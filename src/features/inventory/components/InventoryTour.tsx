@@ -1,20 +1,12 @@
 "use client";
 
-import { useEffect, useRef } from "react";
-import { driver, type DriveStep } from "driver.js";
-import "driver.js/dist/driver.css";
-import { HelpCircle } from "lucide-react";
-import { Button } from "@/shared/components/ui/button";
+import { GuidedTourButton, type DriveStep } from "@/shared/components/tour/GuidedTour";
 
 /**
- * Tour guiado del módulo de inventario / escáner, pensado para la carga del
- * go-live: enseña a los operarios a escanear, vincular el producto, poner lote
- * + vencimiento y registrar la entrada. Se ancla al botón del escáner (único
- * elemento fijo en la página); el resto del flujo ocurre dentro del diálogo del
- * escáner, por eso se explica en tarjetas centradas.
+ * Tour de carga de inventario / escáner para el go-live. Se ancla solo al botón
+ * del escáner (`data-tour="scanner-btn"`, único elemento fijo de la página); el
+ * resto del flujo ocurre dentro del diálogo del escáner y se explica en tarjetas.
  */
-
-const STORAGE_KEY = "inv_tour_seen_v1";
 
 const STEPS: DriveStep[] = [
     {
@@ -78,60 +70,6 @@ const STEPS: DriveStep[] = [
     },
 ];
 
-function runInventoryTour() {
-    const d = driver({
-        showProgress: true,
-        allowClose: true,
-        overlayColor: "#0f172a",
-        overlayOpacity: 0.6,
-        stagePadding: 6,
-        stageRadius: 12,
-        popoverClass: "gvm-tour",
-        nextBtnText: "Siguiente",
-        prevBtnText: "Atrás",
-        doneBtnText: "Entendido",
-        progressText: "{{current}} de {{total}}",
-        steps: STEPS,
-    });
-    d.drive();
-}
-
 export function InventoryTour() {
-    const launched = useRef(false);
-
-    // Auto-abre la guía la PRIMERA vez que un usuario entra al inventario.
-    useEffect(() => {
-        if (launched.current) return;
-        launched.current = true;
-        let seen = true;
-        try { seen = !!localStorage.getItem(STORAGE_KEY); } catch { /* storage bloqueado */ }
-        if (!seen) {
-            try { localStorage.setItem(STORAGE_KEY, "1"); } catch { /* noop */ }
-            const t = setTimeout(runInventoryTour, 900);
-            return () => clearTimeout(t);
-        }
-    }, []);
-
-    return (
-        <>
-            <style>{`
-                .driver-popover.gvm-tour { border-radius: 16px; padding: 18px 18px 14px; max-width: 340px; }
-                .driver-popover.gvm-tour .driver-popover-title { font-size: 15px; font-weight: 800; color: #0f172a; }
-                .driver-popover.gvm-tour .driver-popover-description { font-size: 13px; color: #334155; line-height: 1.5; }
-                .driver-popover.gvm-tour .driver-popover-progress-text { color: #94a3b8; font-weight: 700; font-size: 11px; }
-                .driver-popover.gvm-tour .driver-popover-next-btn {
-                    background: #0096E6; color: #fff; border: none; text-shadow: none; border-radius: 10px;
-                    font-weight: 700; padding: 7px 14px;
-                }
-                .driver-popover.gvm-tour .driver-popover-next-btn:hover { background: #0085cc; }
-                .driver-popover.gvm-tour .driver-popover-prev-btn {
-                    color: #475569; border-radius: 10px; font-weight: 700; text-shadow: none;
-                }
-            `}</style>
-            <Button variant="outline" onClick={runInventoryTour} title="Guía paso a paso de carga de inventario">
-                <HelpCircle className="h-4 w-4 mr-1.5" />
-                Guía de carga
-            </Button>
-        </>
-    );
+    return <GuidedTourButton storageKey="inv_tour_seen_v1" steps={STEPS} label="Guía de carga" />;
 }

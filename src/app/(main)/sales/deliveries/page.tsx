@@ -4,6 +4,7 @@ import { settingsService } from '@/features/settings/services/settingsService';
 import { DocumentList } from '@/features/documents/components/DocumentList';
 import { SalesOrderFiltersBar } from '@/features/sales/components/SalesOrderFiltersBar';
 import { DocumentExportButton } from '@/features/sales/components/DocumentExportButton';
+import { RemisionesTour } from '@/features/sales/components/RemisionesTour';
 import { Button } from '@/shared/components/ui/button';
 import { Card } from '@/shared/components/ui/card';
 import { PageHeader } from '@/shared/components/ui/page-header';
@@ -95,24 +96,27 @@ export default async function DeliveriesPage({ searchParams }: PageProps) {
                     ]}
                     actions={
                         <>
-                            <DocumentExportButton
-                                source="documents"
-                                docType="DELIVERY_NOTE"
-                                filters={{ search, status, warehouse_id: warehouse, start_date: from, end_date: to }}
-                                company={company}
-                                opts={{
-                                    title: 'REMISIONES', partyLabel: 'Cliente', fileLabel: 'Remisiones', sheetName: 'Remisiones',
-                                    statusLabels: { DRAFT: 'Borrador', SENT: 'Despachada', ACCEPTED: 'Entregada', VOIDED: 'Anulada', REJECTED: 'Rechazada' },
-                                }}
-                            />
+                            <RemisionesTour />
+                            <span data-tour="rem-export" className="inline-flex">
+                                <DocumentExportButton
+                                    source="documents"
+                                    docType="DELIVERY_NOTE"
+                                    filters={{ search, status, warehouse_id: warehouse, start_date: from, end_date: to }}
+                                    company={company}
+                                    opts={{
+                                        title: 'REMISIONES', partyLabel: 'Cliente', fileLabel: 'Remisiones', sheetName: 'Remisiones',
+                                        statusLabels: { DRAFT: 'Borrador', SENT: 'Despachada', ACCEPTED: 'Entregada', VOIDED: 'Anulada', REJECTED: 'Rechazada' },
+                                    }}
+                                />
+                            </span>
                             <Button variant="outline" asChild className="h-11 px-4 rounded-xl text-xs font-semibold gap-2">
-                                <Link href="/sales/orders">Pedidos</Link>
+                                <Link href="/sales/orders" data-tour="rem-pedidos">Pedidos</Link>
                             </Button>
                         </>
                     }
                 />
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4" data-tour="rem-estados">
                     {kpis.map((kpi) => (
                         <div key={kpi.label} className="bg-white rounded-2xl p-5 shadow-sm border border-slate-100 flex items-center gap-3">
                             <div className={cn('h-9 w-9 rounded-xl flex items-center justify-center shrink-0', kpi.bg, kpi.color)}>
@@ -135,7 +139,7 @@ export default async function DeliveriesPage({ searchParams }: PageProps) {
                     warehouses={warehouses}
                 />
 
-                <Card className="rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
+                <Card className="rounded-2xl border border-slate-100 shadow-sm overflow-hidden" data-tour="rem-lista">
                     <DocumentList documents={deliveries ?? []} />
                 </Card>
 
