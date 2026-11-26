@@ -7,6 +7,7 @@ import { Button } from '@/shared/components/ui/button';
 import { Package, Plus, Warehouse as WarehouseIcon, FlaskConical, FileSpreadsheet, FileText } from 'lucide-react';
 import Link from 'next/link';
 import { AnalyzeWithAIButton } from '@/features/ai/components/AnalyzeWithAIButton';
+import { InventoryTour } from '@/features/inventory/components/InventoryTour';
 
 interface PageProps {
     searchParams: Promise<{ filter?: string }>
@@ -69,6 +70,7 @@ export default async function InventoryPage({ searchParams }: PageProps) {
                 ]}
                 actions={
                     <>
+                        <InventoryTour />
                         <AnalyzeWithAIButton module="inventory" />
                         <Button asChild variant="outline">
                             <Link href="/inventory/lots">

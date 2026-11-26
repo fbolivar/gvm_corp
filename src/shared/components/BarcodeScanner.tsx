@@ -350,7 +350,7 @@ export function BarcodeScanner() {
 
     return (
         <>
-            <div className="fixed bottom-[6.5rem] right-8 z-50">
+            <div className="fixed bottom-[6.5rem] right-8 z-50" data-tour="scanner-btn">
                 <Button
                     onClick={() => setIsOpen(true)}
                     className="h-12 w-12 rounded-2xl bg-slate-900 border-2 border-white/10 shadow-[0_8px_32px_rgba(0,0,0,0.25)] hover:scale-110 active:scale-95 transition-all group"
