@@ -1,6 +1,7 @@
 import 'server-only'
 import { createAdminClient } from '@/lib/supabase/admin'
 import type { createClient } from '@/lib/supabase/server'
+import { fetchAllRows } from '@/shared/lib/fetchAllRows'
 
 // Fuente ÚNICA de las lecturas de datos para la IA (copiloto `/api/ai/chat` y
 // "Analizar con IA" por módulo). Consulta con admin client (salta RLS), así que
@@ -179,6 +180,51 @@ export async function fetchCRM(db: DB, tenantId: string) {
   return {
     total_pipeline: pipeline, oportunidades_por_etapa: byStage, leads_por_estado: leadsByStatus,
     top_oportunidades: opps.data?.slice(0, 5).map(o => ({ nombre: o.name, valor: Number(o.value), probabilidad: o.probability, etapa: o.stage, cliente: (o.parties as any)?.legal_name })),
+  }
+}
+
+/**
+ * Clientes que NO han comprado en los últimos `dias` (reactivación de cartera).
+ * Se basa en la ÚLTIMA compra real (INVOICE o SALES_ORDER no anulado) por cliente.
+ * Usa fetchAllRows para no caer en el tope de 1.000 filas de PostgREST (si no, un
+ * cliente con compras viejas "desaparecería" y daría un resultado falso).
+ */
+export async function fetchClientesSinCompra(db: DB, tenantId: string, dias = 30) {
+  const rows = await fetchAllRows<{ party_id: string | null; issue_date: string | null; parties: any }>(
+    ({ from, to }) => db
+      .from('documents')
+      .select('party_id, issue_date, parties(legal_name)')
+      .eq('tenant_id', tenantId)
+      .in('doc_type', ['INVOICE', 'SALES_ORDER'])
+      .neq('status', 'VOIDED')
+      .not('party_id', 'is', null)
+      .order('id')
+      .range(from, to),
+    { label: 'ai_clientes_sin_compra' },
+  )
+
+  // Última compra por cliente.
+  const last = new Map<string, { nombre: string; fecha: string }>()
+  for (const r of rows) {
+    if (!r.party_id || !r.issue_date) continue
+    const nombre = (r.parties as any)?.legal_name ?? '—'
+    const prev = last.get(r.party_id)
+    if (!prev || r.issue_date > prev.fecha) last.set(r.party_id, { nombre, fecha: r.issue_date })
+  }
+
+  const hoy = Date.now()
+  const sinCompra: { cliente: string; ultima_compra: string; dias_sin_comprar: number }[] = []
+  for (const { nombre, fecha } of last.values()) {
+    const d = Math.floor((hoy - new Date(`${fecha}T00:00:00`).getTime()) / 86400000)
+    if (d >= dias) sinCompra.push({ cliente: nombre, ultima_compra: fecha, dias_sin_comprar: d })
+  }
+  sinCompra.sort((a, b) => b.dias_sin_comprar - a.dias_sin_comprar)
+
+  return {
+    dias_umbral: dias,
+    clientes_que_han_comprado: last.size,
+    clientes_sin_compra_reciente: sinCompra.length,
+    top_25: sinCompra.slice(0, 25),
   }
 }
 

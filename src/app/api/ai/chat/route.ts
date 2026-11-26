@@ -1,18 +1,22 @@
 // @ts-nocheck
 import { createOpenAI } from '@ai-sdk/openai'
-import { streamText, convertToModelMessages } from 'ai'
+import { streamText, convertToModelMessages, tool, stepCountIs } from 'ai'
+import { z } from 'zod'
 import { createClient } from '@/lib/supabase/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import {
   getAccess, getTenantId,
   fetchSales, fetchInventory, fetchReceivables, fetchPayroll,
-  fetchPurchases, fetchTreasury, fetchCRM, fetchKpis,
+  fetchPurchases, fetchTreasury, fetchCRM, fetchKpis, fetchClientesSinCompra,
 } from '@/features/ai/services/businessData'
 
-// El copiloto consulta los datos con admin client (salta RLS). La autorización
-// por rol se aplica AQUÍ con getAccess (ver aprendizaje CLAUDE.md 2026-11-04).
-// Las lecturas viven en `@/features/ai/services/businessData` y las comparte con
-// "Analizar con IA" por módulo.
+// Copiloto AGÉNTICO: el modelo decide qué herramientas llamar (no se inyectan
+// datos por palabra clave). Cada herramienta consulta con admin client (salta
+// RLS), así que la AUTORIZACIÓN por rol se aplica AQUÍ, dentro de cada execute,
+// con getAccess (ver aprendizaje CLAUDE.md 2026-11-04). Las herramientas son de
+// SOLO LECTURA + navegación: para crear/aprobar/pagar, `irA` devuelve el enlace
+// a la pantalla real (con su confirmación e idempotencia) — el copiloto NUNCA
+// ejecuta una escritura ni afirma haberla hecho.
 
 const openrouter = createOpenAI({
   baseURL: 'https://openrouter.ai/api/v1',
@@ -22,6 +26,21 @@ const openrouter = createOpenAI({
 const model = openrouter('meta-llama/llama-3.3-70b-instruct')
 
 export const maxDuration = 60
+
+// Pantallas a las que el copiloto puede enrutar una acción que no ejecuta.
+const ROUTES: Record<string, { href: string; label: string }> = {
+  nuevo_pedido: { href: '/sales/orders/new', label: 'Crear un pedido de venta' },
+  nueva_cotizacion: { href: '/sales/quotations/new', label: 'Crear una cotización' },
+  remisiones: { href: '/sales/deliveries', label: 'Remisiones' },
+  facturas: { href: '/sales/invoices', label: 'Facturas de venta' },
+  nueva_oc: { href: '/purchasing/orders/new', label: 'Crear una orden de compra' },
+  cartera: { href: '/treasury/cartera', label: 'Reporte de cartera' },
+  tesoreria: { href: '/treasury', label: 'Tesorería' },
+  inventario: { href: '/inventory', label: 'Inventario' },
+  reportes_contables: { href: '/accounting/reports', label: 'Centro de reportes contables' },
+  crm: { href: '/crm', label: 'CRM' },
+  nomina: { href: '/payroll', label: 'Nómina' },
+}
 
 export async function POST(req: Request) {
   try {
@@ -43,98 +62,101 @@ export async function POST(req: Request) {
     const body = await req.json()
     const context = body.context || 'Modulo general'
     const uiMessages = body.messages ?? []
-    const recentMessages = uiMessages.slice(-6)
+    const recentMessages = uiMessages.slice(-8)
     const modelMessages = await convertToModelMessages(recentMessages)
 
-    const systemPrompt = `Eres AI GVM, el copiloto inteligente del ERP GVM Corporation S.A.S. — empresa colombiana de medicina veterinaria.
-
-CAPACIDADES:
-- Tienes acceso a datos reales del negocio (ventas, inventario, cartera, nómina, compras, tesorería, CRM/pipeline, KPIs) SIEMPRE que el usuario tenga permiso.
-- Conoces contabilidad colombiana (PUC), facturación DIAN, legislación laboral (CST) y mejores prácticas empresariales.
-
-REGLAS:
-- Responde SIEMPRE en español colombiano, tutea al usuario.
-- Sé conciso pero completo. Usa bullets y números cuando muestres datos.
-- Formatea montos en pesos colombianos con separador de miles (ej: $15.000.000).
-- Cuando recibas datos, interprétalos para el usuario; no muestres JSON crudo.
-- Si no tienes datos suficientes, dilo honestamente.
-- SEGURIDAD: solo puedes mostrar datos de las áreas a las que el usuario tiene permiso. Si en el bloque de DATOS aparece "ACCESO DENEGADO" para un área, NO muestres ni estimes cifras de esa área: dile con respeto que no tienes autorización. Nunca reveles salarios, nómina ni saldos a quien no tenga acceso.
-- Para acciones que no puedes ejecutar (crear factura, aprobar OC), indica al usuario dónde hacerlo en el sistema.
-
-El usuario está en: ${context}`
-
-    const lastUserMsg = uiMessages.filter(m => m.role === 'user').pop()
-    const query = (lastUserMsg?.content ?? '').toString().toLowerCase()
-
-    // SEGURIDAD: qué áreas puede ver ESTE usuario.
+    // SEGURIDAD: qué áreas puede ver ESTE usuario (espeja los permisos de módulo
+    // y, para salarios, la RLS real can_view_payroll()).
     const access = await getAccess(supabase, user.id)
     const db = createAdminClient()
 
-    const dataBlocks: string[] = []
-    const denied: string[] = []
+    const denied = (area: string) => ({
+      acceso_denegado: true,
+      mensaje: `El usuario NO tiene permiso para ver ${area}. Dile con respeto que no estás autorizado a mostrar esa información y que lo consulte con un administrador. NO inventes ni estimes cifras.`,
+    })
 
-    const needsSales = /vent|factur|ingreso|revenue/i.test(query)
-    const needsInventory = /inventar|stock|product|lote|venc|agot|exist/i.test(query)
-    const needsReceivables = /cartera|cobr|debe|pend|pago|mora|vencid/i.test(query)
-    const needsPayroll = /nomin|emplead|salari|prestam|personal|sueldo/i.test(query)
-    const needsPurchases = /compra|orden|proveedor|oc-|pedido/i.test(query)
-    const needsTreasury = /tesorer|banco|saldo|cuenta|flujo|caja/i.test(query)
-    const needsCRM = /pipeline|oportunid|lead|crm|prospect|client/i.test(query)
-    const needsKPIs = /resumen|ejecutiv|kpi|indicador|dashboard|general|negocio|como va/i.test(query)
-
-    try {
-      if (needsKPIs) {
-        dataBlocks.push(`RESUMEN EJECUTIVO (solo áreas que el usuario puede ver):\n${JSON.stringify(await fetchKpis(db, tenantId, access))}`)
-      } else {
-        if (needsSales) {
-          if (access.sales) dataBlocks.push(`VENTAS:\n${JSON.stringify(await fetchSales(db, tenantId))}`)
-          else denied.push('ventas')
-        }
-        if (needsInventory) {
-          if (access.inventory) dataBlocks.push(`INVENTARIO:\n${JSON.stringify(await fetchInventory(db, tenantId))}`)
-          else denied.push('inventario')
-        }
-        if (needsReceivables) {
-          if (access.sales) dataBlocks.push(`CARTERA:\n${JSON.stringify(await fetchReceivables(db, tenantId))}`)
-          else denied.push('cartera')
-        }
-        if (needsPayroll) {
-          if (access.salaries) dataBlocks.push(`NÓMINA:\n${JSON.stringify(await fetchPayroll(db, tenantId))}`)
-          else denied.push('nómina y salarios')
-        }
-        if (needsPurchases) {
-          if (access.purchasing) dataBlocks.push(`COMPRAS:\n${JSON.stringify(await fetchPurchases(db, tenantId))}`)
-          else denied.push('compras')
-        }
-        if (needsTreasury) {
-          if (access.treasury) dataBlocks.push(`TESORERÍA:\n${JSON.stringify(await fetchTreasury(db, tenantId))}`)
-          else denied.push('tesorería')
-        }
-        if (needsCRM) {
-          if (access.crm) dataBlocks.push(`CRM/PIPELINE:\n${JSON.stringify(await fetchCRM(db, tenantId))}`)
-          else denied.push('CRM')
-        }
-      }
-    } catch (e) {
-      console.error('[ai/chat] Data fetch error:', e)
+    const tools = {
+      resumenEjecutivo: tool({
+        description: 'Resumen ejecutivo del negocio: ventas y compras del mes, margen, empleados, inventario, tickets — solo de las áreas que el usuario puede ver. Úsalo para "cómo va el negocio", "resumen", "KPIs", "dame un panorama".',
+        inputSchema: z.object({}),
+        execute: async () => fetchKpis(db, tenantId, access),
+      }),
+      ventas: tool({
+        description: 'Facturación/ventas del mes: total facturado, número de facturas y top 5 por monto.',
+        inputSchema: z.object({}),
+        execute: async () => (access.sales ? fetchSales(db, tenantId) : denied('ventas')),
+      }),
+      inventario: tool({
+        description: 'Inventario: existencias top, productos con stock bajo y lotes que vencen en 30 días.',
+        inputSchema: z.object({}),
+        execute: async () => (access.inventory ? fetchInventory(db, tenantId) : denied('inventario')),
+      }),
+      cartera: tool({
+        description: 'Cuentas por cobrar (cartera): total, facturas pendientes y vencidas con días de mora.',
+        inputSchema: z.object({}),
+        execute: async () => (access.sales ? fetchReceivables(db, tenantId) : denied('cartera')),
+      }),
+      compras: tool({
+        description: 'Compras: órdenes de compra por estado, valor total y últimas 5.',
+        inputSchema: z.object({}),
+        execute: async () => (access.purchasing ? fetchPurchases(db, tenantId) : denied('compras')),
+      }),
+      tesoreria: tool({
+        description: 'Tesorería: cuentas bancarias, saldo total y últimos movimientos. (Información sensible.)',
+        inputSchema: z.object({}),
+        execute: async () => (access.treasury ? fetchTreasury(db, tenantId) : denied('tesorería (saldos bancarios)')),
+      }),
+      crm: tool({
+        description: 'CRM / pipeline: valor del pipeline, oportunidades por etapa, leads y top oportunidades.',
+        inputSchema: z.object({}),
+        execute: async () => (access.crm ? fetchCRM(db, tenantId) : denied('CRM/pipeline')),
+      }),
+      nomina: tool({
+        description: 'Nómina y salarios individuales: empleados activos, total de salarios, préstamos, horas extra. (Información MUY sensible: salarios.)',
+        inputSchema: z.object({}),
+        execute: async () => (access.salaries ? fetchPayroll(db, tenantId) : denied('nómina y salarios')),
+      }),
+      clientesSinCompra: tool({
+        description: 'Clientes que NO han comprado en los últimos N días (por defecto 30). Úsalo para "quién no compra hace X días", reactivación de cartera, clientes dormidos.',
+        inputSchema: z.object({ dias: z.number().int().min(1).max(365).default(30) }),
+        execute: async ({ dias }) => ((access.sales || access.crm) ? fetchClientesSinCompra(db, tenantId, dias) : denied('clientes y ventas')),
+      }),
+      irA: tool({
+        description: 'Devuelve el ENLACE a la pantalla donde el usuario puede HACER una acción que tú NO ejecutas: crear un pedido/cotización/OC, ver un reporte completo, ir a un módulo. Úsalo siempre que te pidan "créame…", "genera…", "registra…", "aprueba…". NUNCA afirmes que creaste, cambiaste, aprobaste o pagaste algo: solo entregas el enlace para que el usuario lo haga él mismo en la pantalla con su confirmación.',
+        inputSchema: z.object({ destino: z.enum(Object.keys(ROUTES) as [string, ...string[]]) }),
+        execute: async ({ destino }) => {
+          const r = ROUTES[destino]
+          return r ? { enlace: r.href, pantalla: r.label } : { error: 'destino no disponible' }
+        },
+      }),
     }
 
-    if (denied.length > 0) {
-      dataBlocks.push(
-        `ACCESO DENEGADO: el usuario NO tiene permiso para ver: ${denied.join(', ')}. ` +
-        `Dile amablemente que no tienes autorización para mostrarle esa información y que lo ` +
-        `consulte con un administrador si la necesita. NO inventes ni estimes cifras de esas áreas.`,
-      )
-    }
+    const systemPrompt = `Eres AI GVM, el copiloto AGÉNTICO del ERP de GVM Corporation S.A.S. — empresa colombiana de medicina veterinaria.
 
-    const dataContext = dataBlocks.length > 0
-      ? `\n\n--- DATOS REALES DEL NEGOCIO (usa estos datos para responder) ---\n${dataBlocks.join('\n\n')}\n--- FIN DATOS ---`
-      : ''
+CÓMO TRABAJAS:
+- Tienes HERRAMIENTAS para consultar datos reales del negocio (resumenEjecutivo, ventas, inventario, cartera, compras, tesoreria, crm, nomina, clientesSinCompra) y una de navegación (irA). USA las herramientas cuando el usuario pida datos; no inventes cifras.
+- Puedes encadenar varias herramientas si hace falta (p. ej. resumenEjecutivo + cartera).
+- Conoces contabilidad colombiana (PUC), facturación DIAN y legislación laboral (CST).
+
+LÍMITES (MUY IMPORTANTE):
+- Solo puedes LEER datos y DAR ENLACES. No ejecutas acciones que cambian datos (crear/editar/anular documentos, aprobar, pagar, mover inventario).
+- Si el usuario pide una acción de ese tipo ("créame un pedido", "genera la factura", "aprueba la OC", "registra un pago"), usa la herramienta irA para darle el enlace exacto de la pantalla y guíalo brevemente. NUNCA digas que lo hiciste tú: tú no creas ni cambias nada.
+- SEGURIDAD: si una herramienta devuelve "acceso_denegado", NO muestres ni estimes cifras de esa área; dile con respeto que no tienes autorización. Nunca reveles salarios, nómina ni saldos a quien no tenga acceso.
+
+ESTILO:
+- Responde SIEMPRE en español colombiano, tutea al usuario.
+- Conciso pero completo. Bullets y números cuando muestres datos. Interpreta los datos; no muestres JSON crudo.
+- Montos en pesos colombianos con separador de miles (ej: $15.000.000).
+- Cuando uses irA, muestra el enlace como una ruta clara (ej: "Ábrelo aquí: /sales/orders/new").
+
+El usuario está en la pantalla: ${context}`
 
     const result = streamText({
       model,
-      system: systemPrompt + dataContext,
+      system: systemPrompt,
       messages: modelMessages,
+      tools,
+      stopWhen: stepCountIs(6),
     })
 
     return result.toTextStreamResponse()
