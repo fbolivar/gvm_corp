@@ -157,7 +157,7 @@ export function AICopilot() {
     return (
       <button
         onClick={() => setOpen(true)}
-        className="fixed bottom-6 right-6 z-50 h-14 w-14 rounded-full bg-gradient-to-br from-blue-600 to-emerald-600 text-white shadow-lg hover:shadow-xl hover:scale-105 transition-all flex items-center justify-center group"
+        className="fixed bottom-6 right-24 z-[60] h-14 w-14 rounded-full bg-gradient-to-br from-blue-600 to-emerald-600 text-white shadow-lg hover:shadow-xl hover:scale-105 transition-all flex items-center justify-center group"
         title="AI GVM"
         aria-label="Abrir AI GVM"
       >
@@ -169,10 +169,10 @@ export function AICopilot() {
   return (
     <div
       className={cn(
-        "fixed z-50 bg-white rounded-2xl shadow-2xl border border-slate-200 flex flex-col overflow-hidden transition-all",
+        "fixed z-[60] bg-white rounded-2xl shadow-2xl border border-slate-200 flex flex-col overflow-hidden transition-all",
         minimized
           ? "bottom-6 right-6 w-72 h-14"
-          : "bottom-6 right-6 w-96 h-[32rem]"
+          : "bottom-6 right-6 w-96 h-[32rem] max-w-[calc(100vw-2rem)]"
       )}
     >
       {/* Header */}

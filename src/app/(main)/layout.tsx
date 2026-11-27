@@ -17,6 +17,7 @@ const AnnouncementsBanner = dynamic(() => import("@/features/super-admin/compone
 const TenantBrandingProvider = dynamic(() => import("@/shared/components/TenantBrandingProvider").then(mod => mod.TenantBrandingProvider), { ssr: false })
 const ChatPresence = dynamic(() => import("@/features/collaboration/components/ChatPresence").then(mod => mod.ChatPresence), { ssr: false })
 const ChatDock = dynamic(() => import("@/features/collaboration/components/ChatDock").then(mod => mod.ChatDock), { ssr: false })
+const AICopilot = dynamic(() => import("@/features/ai/components/AICopilot").then(mod => mod.AICopilot), { ssr: false })
 
 export default function MainLayout({
   children,
@@ -56,6 +57,9 @@ export default function MainLayout({
       {/* Presencia global + notificaciones de chat */}
       <ChatPresence />
       <ChatDock />
+
+      {/* Copiloto AI agéntico (botón flotante a la izquierda del chat) */}
+      <AICopilot />
 
       {/* PWA Service Worker Registration */}
       <PWARegister />
