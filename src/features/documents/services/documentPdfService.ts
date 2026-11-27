@@ -12,6 +12,17 @@ const LINE: RGB = [223, 227, 235];    // bordes suaves
 const SOFT: RGB = [246, 247, 251];    // fondo sutil de filas/bloques
 const WHITE: RGB = [255, 255, 255];
 
+/** Leyendas legales configurables por tenant (tenants.invoice_config). */
+export interface InvoiceConfig {
+    actividad_economica?: string | null;
+    responsabilidades?: string[] | null;
+    ica_leyenda?: string | null;
+    ica_sedes?: { sede?: string; dir?: string; cel?: string; tarifa?: string }[] | null;
+    pie_legal?: string | null;
+    bancos?: { banco?: string; tipo?: string; numero?: string }[] | null;
+    contactos?: { facturacion?: string; cartera?: string; contabilidad?: string } | null;
+}
+
 export interface TenantPdfInfo {
     name: string;
     nit: string;
@@ -24,6 +35,7 @@ export interface TenantPdfInfo {
     logo_url?: string | null;
     primary_color?: string | null;
     accent_color?: string | null;
+    invoice_config?: InvoiceConfig | null;
 }
 
 export interface DianResolutionPdfInfo {
@@ -459,11 +471,63 @@ export const documentPdfService = {
             y += 13;
         }
 
+        // =====================================================
+        // BLOQUE LEGAL (factura / notas) — leyendas configurables por tenant
+        // (tenants.invoice_config). Lo electrónico (CUFE/QR/resolución DIAN) lo
+        // agrega el proveedor de facturación electrónica, no este PDF base.
+        // =====================================================
+        const ic = company.invoice_config;
+        const isLegalDoc = ['INVOICE', 'CREDIT_NOTE', 'DEBIT_NOTE'].includes(document.doc_type);
+        const legal: string[] = [];
+        if (ic && isLegalDoc) {
+            if (Array.isArray(ic.responsabilidades) && ic.responsabilidades.length) legal.push(ic.responsabilidades.join('   ·   '));
+            if (ic.actividad_economica) legal.push(`Actividad Económica ${ic.actividad_economica}`);
+            if (ic.ica_leyenda && Array.isArray(ic.ica_sedes) && ic.ica_sedes.length) {
+                legal.push(ic.ica_leyenda);
+                for (const s of ic.ica_sedes) {
+                    legal.push(`${s.sede || ''}: ${[s.dir, s.cel ? `Cel ${s.cel}` : '', s.tarifa ? `Tarifa ICA ${s.tarifa}` : ''].filter(Boolean).join(' · ')}`);
+                }
+            }
+            if (Array.isArray(ic.bancos) && ic.bancos.length) {
+                legal.push('Consignar a: ' + ic.bancos.map(b => `${b.banco || ''} ${b.tipo || ''} ${b.numero || ''}`.trim()).join('   ·   '));
+            }
+            if (ic.contactos) {
+                const c = ic.contactos;
+                legal.push([c.facturacion ? `Facturación: ${c.facturacion}` : '', c.cartera ? `Cartera: ${c.cartera}` : '', c.contabilidad ? `Contabilidad: ${c.contabilidad}` : ''].filter(Boolean).join('   ·   '));
+            }
+        }
+
+        doc.setFontSize(6);
+        const legalWrapped: string[] = [];
+        for (const l of legal) for (const w of (doc.splitTextToSize(l, CW - 8) as string[])) legalWrapped.push(w);
+
+        const pieLegal = ic?.pie_legal || 'La presente se asemeja en todos sus efectos legales a una letra de cambio (Art. 774 C.Co, Ley 1231/2008).';
+        const pieWrapped = doc.splitTextToSize(pieLegal, CW - 10) as string[];
+
+        // Salto de página si el bloque legal + el pie no caben.
+        const pageH = doc.internal.pageSize.height;
+        const needed = legalWrapped.length * 3 + pieWrapped.length * 3.4 + 20;
+        if (y + needed > pageH - M) { doc.addPage(); y = M; }
+
+        if (legalWrapped.length) {
+            const boxH = 4 + legalWrapped.length * 3;
+            doc.setFillColor(...SOFT);
+            doc.setDrawColor(...LINE);
+            doc.setLineWidth(0.3);
+            doc.roundedRect(M, y, CW, boxH, 2, 2, 'FD');
+            doc.setFontSize(6);
+            doc.setFont('helvetica', 'normal');
+            doc.setTextColor(...MUTED);
+            let ly = y + 3.5;
+            for (const w of legalWrapped) { doc.text(w, M + 3, ly); ly += 3; }
+            y += boxH + 3;
+        }
+
         doc.setFontSize(6.5);
         doc.setFont('helvetica', 'normal');
         doc.setTextColor(...MUTED);
-        doc.text('La presente se asemeja en todos sus efectos legales a una letra de cambio (Art. 774 C.Co, Ley 1231/2008).', pw / 2, y, { align: 'center' });
-        y += 6;
+        for (const w of pieWrapped) { doc.text(w, pw / 2, y, { align: 'center' }); y += 3.4; }
+        y += 2.6;
 
         // Footer contacto
         doc.setDrawColor(...LINE);

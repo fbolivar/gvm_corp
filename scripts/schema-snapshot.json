@@ -1673,6 +1673,7 @@
   ],
   "tenants": [
     "accent_color",
+    "invoice_config",
     "address",
     "app_name",
     "auto_post_cogs",
