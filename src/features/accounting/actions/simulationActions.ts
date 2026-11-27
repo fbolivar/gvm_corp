@@ -6,6 +6,8 @@ import { canViewModule } from '@/shared/lib/moduleGuard'
 import { accountingService } from '../services/accountingService'
 import { purchaseAccountingService } from '../services/purchaseAccountingService'
 import { costOfSalesService } from '../services/costOfSalesService'
+import { buildRemisionEntry } from '../services/remisionAccountingEngine'
+import { resolveLineIvaRate } from '../services/salesAccountingEngine'
 
 /**
  * Simulación de la contabilización de ventas.
@@ -243,6 +245,103 @@ export async function simulateSalesAccountingAction(
                 debit: l.debit,
                 credit: l.credit,
             })),
+        })
+    }
+
+    return { documents, totals }
+}
+
+// ─── Simulación de REMISIONES (modelo de consignación) ──────────────────────
+
+export interface SimulatedRemisionDoc {
+    id: string;
+    number: string | null;
+    issue_date: string | null;
+    party_name: string;
+    party_doc: string;
+    doc_total: number;
+    base: number;
+    iva: number;
+    total: number;
+    balanced: boolean;
+    warnings: string[];
+    lines: SimulatedLine[];
+}
+
+export interface RemisionSimulationResult {
+    documents: SimulatedRemisionDoc[];
+    totals: { analizados: number; contabilizables: number; con_advertencias: number; base: number; iva: number; total: number };
+    error?: string;
+}
+
+const EMPTY_REMISION: RemisionSimulationResult = {
+    documents: [],
+    totals: { analizados: 0, contabilizables: 0, con_advertencias: 0, base: 0, iva: 0, total: 0 },
+}
+
+/**
+ * Simulación del asiento de la REMISIÓN (consignación): por cada remisión muestra
+ * 13050502 Clientes remisiones (débito) / 14359510 Inventario en consignación
+ * (crédito) / 24080108 IVA transitorio (crédito). NO guarda nada — es para que el
+ * contador valide el modelo antes de encenderlo. Fase 1 del motor remisión→factura.
+ */
+export async function simulateRemisionAccountingAction(from: string, to: string, limit = 300): Promise<RemisionSimulationResult> {
+    const supabase = await createClient()
+    const { data: { user } } = await supabase.auth.getUser()
+    if (!user) return { ...EMPTY_REMISION, error: 'Sesión expirada. Vuelve a iniciar sesión.' }
+
+    const { data: docs, error } = await supabase
+        .from('documents')
+        .select('id, number, doc_type, status, issue_date, total, party:parties(legal_name, doc_number), lines:document_lines(qty, unit_price, tax_config, product:products(tax_category))')
+        .eq('doc_type', 'DELIVERY_NOTE')
+        .neq('status', 'VOIDED')
+        .gte('issue_date', from)
+        .lte('issue_date', to)
+        .order('issue_date', { ascending: true })
+        .limit(limit)
+
+    if (error) return { ...EMPTY_REMISION, error: `No se pudieron leer las remisiones: ${error.message}` }
+
+    const documents: SimulatedRemisionDoc[] = []
+    const totals = { ...EMPTY_REMISION.totals }
+
+    for (const raw of docs ?? []) {
+        const doc = raw as Record<string, unknown>
+        const partyRel = doc.party as { legal_name?: string; doc_number?: string } | Array<{ legal_name?: string; doc_number?: string }> | null
+        const party = Array.isArray(partyRel) ? partyRel[0] : partyRel
+
+        const rawLines = (doc.lines as Array<Record<string, unknown>>) ?? []
+        const engineLines = rawLines.map(l => {
+            const prodRel = l.product as { tax_category?: string } | Array<{ tax_category?: string }> | null
+            const prod = Array.isArray(prodRel) ? prodRel[0] : prodRel
+            return {
+                qty: Number(l.qty) || 0,
+                unit_price: Number(l.unit_price) || 0,
+                iva_rate: resolveLineIvaRate(l.tax_config, prod?.tax_category),
+            }
+        })
+
+        const r = buildRemisionEntry(engineLines)
+        totals.analizados++
+        if (r.warnings.length > 0) totals.con_advertencias++
+        if (r.totals.total > 0) {
+            totals.contabilizables++
+            totals.base += r.totals.base
+            totals.iva += r.totals.iva
+            totals.total += r.totals.total
+        }
+
+        documents.push({
+            id: String(doc.id),
+            number: (doc.number as string) ?? null,
+            issue_date: (doc.issue_date as string) ?? null,
+            party_name: party?.legal_name ?? 'Cliente',
+            party_doc: party?.doc_number ?? '',
+            doc_total: Number(doc.total) || 0,
+            base: r.totals.base, iva: r.totals.iva, total: r.totals.total,
+            balanced: Math.abs(r.totals.debit - r.totals.credit) < 0.01,
+            warnings: r.warnings,
+            lines: r.lines.map(l => ({ account_code: l.account_code, concept: l.concept, iva_rate: l.iva_rate, debit: l.debit, credit: l.credit })),
         })
     }
 
