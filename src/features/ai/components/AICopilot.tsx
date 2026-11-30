@@ -1,7 +1,7 @@
 "use client"
 
 import { useState, useRef, useEffect, useCallback, FormEvent } from "react"
-import { usePathname } from "next/navigation"
+import { usePathname, useRouter } from "next/navigation"
 import { Button } from "@/shared/components/ui/button"
 import { cn } from "@/shared/lib/utils"
 import {
@@ -12,35 +12,12 @@ import {
   Maximize2,
   User as UserIcon,
   AlertCircle,
+  Sparkles,
+  ArrowRight,
 } from "lucide-react"
 
-/** Pig face SVG icon — AI GVM mascot */
-function PigIcon({ className }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 64 64"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      className={className}
-    >
-      <circle cx="32" cy="34" r="22" fill="#F8BBD0" />
-      <ellipse cx="14" cy="18" rx="8" ry="10" fill="#F48FB1" transform="rotate(-15 14 18)" />
-      <ellipse cx="14" cy="18" rx="5" ry="7" fill="#F8BBD0" transform="rotate(-15 14 18)" />
-      <ellipse cx="50" cy="18" rx="8" ry="10" fill="#F48FB1" transform="rotate(15 50 18)" />
-      <ellipse cx="50" cy="18" rx="5" ry="7" fill="#F8BBD0" transform="rotate(15 50 18)" />
-      <circle cx="23" cy="30" r="3.5" fill="#1a1a1a" />
-      <circle cx="24" cy="28.8" r="1.2" fill="white" />
-      <circle cx="41" cy="30" r="3.5" fill="#1a1a1a" />
-      <circle cx="42" cy="28.8" r="1.2" fill="white" />
-      <ellipse cx="32" cy="40" rx="10" ry="7" fill="#F48FB1" />
-      <ellipse cx="28" cy="40" rx="2.5" ry="2" fill="#E91E63" />
-      <ellipse cx="36" cy="40" rx="2.5" ry="2" fill="#E91E63" />
-      <path d="M28 46c2 2 6 2 8 0" stroke="#C2185B" strokeWidth="1.5" strokeLinecap="round" fill="none" />
-      <circle cx="16" cy="38" r="4" fill="#F48FB1" opacity="0.4" />
-      <circle cx="48" cy="38" r="4" fill="#F48FB1" opacity="0.4" />
-    </svg>
-  )
-}
+/** El servidor marca una navegación con [[IR:/ruta|Etiqueta]] → botón real. */
+const NAV_RE = /\[\[IR:([^|\]]+)\|([^\]]+)\]\]/
 
 interface ChatMessage {
   id: string
@@ -56,6 +33,7 @@ export function AICopilot() {
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const pathname = usePathname()
+  const router = useRouter()
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const abortRef = useRef<AbortController | null>(null)
 
@@ -157,11 +135,11 @@ export function AICopilot() {
     return (
       <button
         onClick={() => setOpen(true)}
-        className="fixed bottom-6 right-24 z-[60] h-14 w-14 rounded-full bg-gradient-to-br from-blue-600 to-emerald-600 text-white shadow-lg hover:shadow-xl hover:scale-105 transition-all flex items-center justify-center group"
-        title="AI GVM"
+        className="fixed right-4 bottom-[5.5rem] md:right-6 md:bottom-28 z-[60] h-14 w-14 rounded-full bg-gradient-to-br from-sky-500 to-blue-600 text-white shadow-lg ring-4 ring-sky-500/15 hover:shadow-xl hover:scale-105 transition-all flex items-center justify-center group"
+        title="AI GVM — Copiloto"
         aria-label="Abrir AI GVM"
       >
-        <PigIcon className="h-9 w-9 group-hover:rotate-12 transition-transform" />
+        <Sparkles className="h-6 w-6 group-hover:rotate-12 transition-transform" />
       </button>
     )
   }
@@ -178,7 +156,7 @@ export function AICopilot() {
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-3 bg-gradient-to-r from-blue-600 to-emerald-600 text-white shrink-0">
         <div className="flex items-center gap-2">
-          <PigIcon className="h-6 w-6" />
+          <Sparkles className="h-5 w-5" />
           <span className="text-xs font-black uppercase tracking-widest">AI GVM</span>
         </div>
         <div className="flex items-center gap-1">
@@ -209,7 +187,7 @@ export function AICopilot() {
           <div className="flex-1 overflow-y-auto p-4 space-y-4">
             {messages.length === 0 && (
               <div className="text-center py-8">
-                <PigIcon className="h-14 w-14 mx-auto mb-3 opacity-30" />
+                <Sparkles className="h-12 w-12 mx-auto mb-3 text-sky-300" />
                 <p className="text-xs font-bold text-slate-400">Soy AI GVM, tu copiloto de negocio</p>
                 <p className="text-[10px] text-slate-300 mt-1">Preguntame por datos reales de la empresa</p>
                 <div className="flex flex-wrap gap-2 mt-4 justify-center">
@@ -226,33 +204,50 @@ export function AICopilot() {
               </div>
             )}
 
-            {messages.map((m) => (
-              <div
-                key={m.id}
-                className={cn("flex gap-3", m.role === 'user' ? 'justify-end' : '')}
-              >
-                {m.role === 'assistant' && (
-                  <div className="h-7 w-7 rounded-lg bg-emerald-100 flex items-center justify-center shrink-0">
-                    <PigIcon className="h-5 w-5" />
-                  </div>
-                )}
+            {messages.map((m) => {
+              const navMatch = m.role === 'assistant' ? m.text.match(NAV_RE) : null
+              const displayText = navMatch ? m.text.replace(NAV_RE, '').trim() : m.text
+              return (
                 <div
-                  className={cn(
-                    "max-w-[80%] px-3 py-2 rounded-xl text-sm leading-relaxed",
-                    m.role === 'user'
-                      ? 'bg-blue-600 text-white rounded-br-none'
-                      : 'bg-slate-100 text-slate-700 rounded-bl-none'
-                  )}
+                  key={m.id}
+                  className={cn("flex gap-3", m.role === 'user' ? 'justify-end' : '')}
                 >
-                  <p className="whitespace-pre-wrap text-xs">{m.text}</p>
-                </div>
-                {m.role === 'user' && (
-                  <div className="h-7 w-7 rounded-lg bg-blue-100 flex items-center justify-center shrink-0">
-                    <UserIcon className="h-4 w-4 text-blue-600" />
+                  {m.role === 'assistant' && (
+                    <div className="h-7 w-7 rounded-lg bg-emerald-100 flex items-center justify-center shrink-0">
+                      <Sparkles className="h-4 w-4 text-emerald-600" />
+                    </div>
+                  )}
+                  <div
+                    className={cn(
+                      "max-w-[80%] px-3 py-2 rounded-xl text-sm leading-relaxed",
+                      m.role === 'user'
+                        ? 'bg-blue-600 text-white rounded-br-none'
+                        : 'bg-slate-100 text-slate-700 rounded-bl-none'
+                    )}
+                  >
+                    {displayText && <p className="whitespace-pre-wrap text-xs">{displayText}</p>}
+                    {navMatch && (
+                      <button
+                        type="button"
+                        onClick={() => { router.push(navMatch[1]); handleClose() }}
+                        className={cn(
+                          "inline-flex items-center gap-1 text-[11px] font-bold px-3 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors",
+                          displayText ? "mt-2" : ""
+                        )}
+                      >
+                        Abrir {navMatch[2]}
+                        <ArrowRight className="h-3 w-3" />
+                      </button>
+                    )}
                   </div>
-                )}
-              </div>
-            ))}
+                  {m.role === 'user' && (
+                    <div className="h-7 w-7 rounded-lg bg-blue-100 flex items-center justify-center shrink-0">
+                      <UserIcon className="h-4 w-4 text-blue-600" />
+                    </div>
+                  )}
+                </div>
+              )
+            })}
 
             {isLoading && messages[messages.length - 1]?.role !== 'assistant' && (
               <div className="flex gap-3">

@@ -1,6 +1,6 @@
 // @ts-nocheck
 import { createOpenAI } from '@ai-sdk/openai'
-import { streamText, convertToModelMessages, tool, stepCountIs } from 'ai'
+import { generateText, convertToModelMessages, tool, stepCountIs } from 'ai'
 import { z } from 'zod'
 import { createClient } from '@/lib/supabase/server'
 import { createAdminClient } from '@/lib/supabase/admin'
@@ -29,17 +29,25 @@ export const maxDuration = 60
 
 // Pantallas a las que el copiloto puede enrutar una acción que no ejecuta.
 const ROUTES: Record<string, { href: string; label: string }> = {
+  // Crear
   nuevo_pedido: { href: '/sales/orders/new', label: 'Crear un pedido de venta' },
   nueva_cotizacion: { href: '/sales/quotations/new', label: 'Crear una cotización' },
+  nueva_oc: { href: '/purchasing/orders/new', label: 'Crear una orden de compra' },
+  // Listas / módulos
+  pedidos: { href: '/sales/orders', label: 'Pedidos de venta' },
+  cotizaciones: { href: '/sales/quotations', label: 'Cotizaciones' },
   remisiones: { href: '/sales/deliveries', label: 'Remisiones' },
   facturas: { href: '/sales/invoices', label: 'Facturas de venta' },
-  nueva_oc: { href: '/purchasing/orders/new', label: 'Crear una orden de compra' },
-  cartera: { href: '/treasury/cartera', label: 'Reporte de cartera' },
+  ventas: { href: '/sales', label: 'Ventas' },
+  ordenes_compra: { href: '/purchasing/orders', label: 'Órdenes de compra' },
+  compras: { href: '/purchasing', label: 'Compras' },
+  cartera: { href: '/treasury/cartera', label: 'Cartera' },
   tesoreria: { href: '/treasury', label: 'Tesorería' },
   inventario: { href: '/inventory', label: 'Inventario' },
-  reportes_contables: { href: '/accounting/reports', label: 'Centro de reportes contables' },
+  reportes_contables: { href: '/accounting/reports', label: 'Reportes contables' },
   crm: { href: '/crm', label: 'CRM' },
   nomina: { href: '/payroll', label: 'Nómina' },
+  dashboard: { href: '/dashboard', label: 'Tablero principal' },
 }
 
 export async function POST(req: Request) {
@@ -147,11 +155,11 @@ ESTILO:
 - Responde SIEMPRE en español colombiano, tutea al usuario.
 - Conciso pero completo. Bullets y números cuando muestres datos. Interpreta los datos; no muestres JSON crudo.
 - Montos en pesos colombianos con separador de miles (ej: $15.000.000).
-- Cuando uses irA, muestra el enlace como una ruta clara (ej: "Ábrelo aquí: /sales/orders/new").
+- Cuando uses irA, NO escribas la ruta ni URLs: solo confirma en una frase breve qué pantalla vas a abrir (el sistema muestra un botón para ir). Ej: "Te llevo a crear el pedido."
 
 El usuario está en la pantalla: ${context}`
 
-    const result = streamText({
+    const result = await generateText({
       model,
       system: systemPrompt,
       messages: modelMessages,
@@ -159,7 +167,38 @@ El usuario está en la pantalla: ${context}`
       stopWhen: stepCountIs(6),
     })
 
-    return result.toTextStreamResponse()
+    // Navegación determinista: si el modelo usó irA (crear/ver/ir a una pantalla),
+    // tomamos su enlace del resultado de la herramienta. No dependemos de que el
+    // modelo escriba texto después — por eso antes salía vacío ("No pude generar
+    // una respuesta") y la acción no funcionaba.
+    let navLink: { enlace: string; pantalla: string } | null = null
+    try {
+      const steps = (result as unknown as { steps?: Array<{ toolResults?: Array<{ toolName?: string; output?: unknown; result?: unknown }> }> }).steps ?? []
+      for (const st of steps) {
+        for (const tr of st.toolResults ?? []) {
+          if (tr.toolName === 'irA') {
+            const out = (tr.output ?? tr.result) as { enlace?: string; pantalla?: string } | undefined
+            if (out?.enlace) navLink = { enlace: out.enlace, pantalla: out.pantalla ?? 'la pantalla' }
+          }
+        }
+      }
+    } catch { /* sin navegación: seguimos con el texto */ }
+
+    let text = (result.text ?? '').trim()
+
+    if (navLink) {
+      const human = text || `Perfecto. Esto se hace en la pantalla de ${navLink.pantalla}, donde queda con su confirmación y numeración. Yo no creo ni cambio nada: lo haces tú ahí.`
+      // Marcador que el cliente convierte en un botón de navegación real.
+      text = `${human}\n[[IR:${navLink.enlace}|${navLink.pantalla}]]`
+    }
+
+    if (!text) {
+      text = 'No pude obtener datos para responder eso. ¿Puedes reformular la pregunta o darme un poco más de contexto?'
+    }
+
+    return new Response(text, {
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    })
   } catch (error: unknown) {
     console.error('[ai/chat] Error:', error)
     const msg = error instanceof Error ? error.message : 'Error del AI'
