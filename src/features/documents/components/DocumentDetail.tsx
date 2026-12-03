@@ -239,6 +239,11 @@ export function DocumentDetail({ document, relatedDocuments, tenantInfo, dianRes
     };
 
     const isSent = document.status === 'SENT';
+    // Emitido electrónicamente = ya hay un CUFE real aceptado por la DIAN (mock o
+    // proveedor tecnológico). El estado maestro pasa a 'ACCEPTED' al emitir, así que
+    // `isSent` (=== 'SENT') NO alcanza para mostrar la Certificación DIAN: el panel
+    // se gobierna por la existencia del CUFE del documento electrónico.
+    const isEmitted = !!document.electronic_document?.cufe;
     const isDraft = document.status === 'DRAFT';
     const isInvoice = document.doc_type === 'INVOICE';
     const isDeliveryNote = document.doc_type === 'DELIVERY_NOTE';
@@ -524,9 +529,9 @@ export function DocumentDetail({ document, relatedDocuments, tenantInfo, dianRes
 
                     <Badge className={cn(
                         "h-11 px-4 rounded-xl font-black text-[10px] tracking-widest border-none shadow-sm uppercase flex items-center",
-                        isSent ? "bg-emerald-50 text-emerald-600" : "bg-slate-50 text-slate-400"
+                        (isSent || document.status === 'ACCEPTED') ? "bg-emerald-50 text-emerald-600" : "bg-slate-50 text-slate-400"
                     )}>
-                        {isSent ? '✓ ACEPTADO' : 'BORRADOR'}
+                        {(isSent || document.status === 'ACCEPTED') ? '✓ ACEPTADO' : 'BORRADOR'}
                     </Badge>
                 </div>
             </div>
@@ -717,7 +722,7 @@ export function DocumentDetail({ document, relatedDocuments, tenantInfo, dianRes
 
                 {/* Sidebar - Certification (Right) */}
                 <div className="lg:col-span-4 space-y-10">
-                    {isSent ? (
+                    {isEmitted ? (
                         <Card className="bg-emerald-50/50 border-none shadow-premium relative overflow-hidden group rounded-[2.5rem]">
                             <div className="absolute top-0 right-0 p-8 opacity-10 group-hover:scale-110 transition-transform duration-1000">
                                 <ShieldCheck className="h-32 w-32 text-emerald-600 rotate-12" />
