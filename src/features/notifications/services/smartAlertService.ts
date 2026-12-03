@@ -35,7 +35,45 @@ export const smartAlertService = {
             this.checkContractsExpiringAlert(client),
             this.checkExpiringLotsAlert(client),
             this.checkAbsenceAlert(client),
+            this.checkOffsiteBackupStaleAlert(client),
         ]);
+    },
+
+    // ─── Respaldo off-site (disco local de GVM) ───────────────────────────────
+
+    /**
+     * Alerta si el respaldo al disco local de GVM lleva varios días sin correr.
+     * El servidor local envía un "latido" (POST /api/backup/sync) al terminar
+     * cada sincronización; si el más reciente es más viejo que STALE_DAYS, algo
+     * pasó (servidor apagado, disco desconectado, red). Si NUNCA hubo latido, no
+     * alerta (evita ruido antes de instalar el agente en el servidor).
+     */
+    async checkOffsiteBackupStaleAlert(client: SupabaseClient) {
+        try {
+            const STALE_DAYS = 3;
+            // Función SECURITY DEFINER: devuelve solo la última fecha (sin exponer
+            // host/note entre tenants). Si falla, lo dejamos registrado y salimos:
+            // una alerta de respaldo NUNCA debe morir en silencio.
+            const { data, error } = await client.rpc('get_last_offsite_sync');
+            if (error) {
+                console.error('[smartAlerts] offsite backup (rpc):', error.message);
+                return;
+            }
+            const lastSync = data as string | null;
+            if (!lastSync) return; // sin historial: no alertamos (agente aún no instalado)
+            const days = Math.floor((Date.now() - new Date(lastSync).getTime()) / 86400000);
+            if (days >= STALE_DAYS) {
+                await this.triggerAlert(client, {
+                    alertKey: 'OFFSITE_BACKUP_STALE',
+                    title: `Respaldo local sin ejecutarse hace ${days} días`,
+                    body: `La copia de seguridad al disco de GVM no se ha realizado en ${days} días. Verifica que el servidor y el disco externo estén encendidos y conectados.`,
+                    category: 'BACKUP',
+                    link: '/settings/backup',
+                }, 'HIGH');
+            }
+        } catch (e) {
+            console.error('[smartAlerts] offsite backup:', e);
+        }
     },
 
     // ─── Período de prueba (PRP-007) ──────────────────────────────────────────

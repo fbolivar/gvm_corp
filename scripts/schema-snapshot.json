@@ -895,6 +895,16 @@
     "verified_by",
     "warehouse_id"
   ],
+  "offsite_backup_heartbeats": [
+    "created_at",
+    "downloaded",
+    "failed",
+    "host",
+    "id",
+    "note",
+    "synced_at",
+    "total"
+  ],
   "opening_balances": [
     "account_code",
     "account_id",
