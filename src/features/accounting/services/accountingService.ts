@@ -482,6 +482,90 @@ export const accountingService = {
     },
 
     /**
+     * Retención INFORMATIVA para mostrar en cotización/pedido/factura: lo que el
+     * CLIENTE le practicará a GVM al momento del pago (retefuente, ReteICA,
+     * ReteIVA). Reutiliza el MISMO motor y parametrización que la contabilización
+     * (buildSalesEntry), tratando cualquier documento de venta como FV, y se queda
+     * solo con las retenciones del cliente (NO la autorretención, que la declara
+     * GVM). Es solo informativo: no contabiliza ni cambia la cartera.
+     */
+    async computeInformativeWithholdings(
+        client: SupabaseClient,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        document: any,
+    ): Promise<{ retefuente: number; reteica: number; reteiva: number; total: number }> {
+        const zero = { retefuente: 0, reteica: 0, reteiva: 0, total: 0 };
+        const docLines = Array.isArray(document.lines) ? document.lines : [];
+        if (docLines.length === 0 || !document.party_id) return zero;
+
+        const { data: party } = await client
+            .from('parties')
+            .select('taxpayer_type, payment_term_days, city')
+            .eq('id', document.party_id)
+            .maybeSingle();
+
+        const { data: types } = await client.from('taxpayer_types').select('code, legacy_code');
+        const legacy = (party?.taxpayer_type as string | null) ?? null;
+        const match = (types ?? []).find((t: { code: string; legacy_code: string | null }) => t.code === legacy || t.legacy_code === legacy);
+        const taxpayerCode = match?.code ?? 'PJ';
+        const paymentForm = resolvePaymentForm(document.payment_form, party?.payment_term_days);
+
+        const { data: ruleRows } = await client
+            .from('accounting_rules')
+            .select('iva_rate, account_code, nature, concept')
+            .eq('doc_kind', 'FV')
+            .eq('payment_form', paymentForm)
+            .eq('taxpayer_code', taxpayerCode)
+            .eq('is_active', true);
+
+        const year = Number((document.issue_date ?? '').slice(0, 4)) || new Date().getFullYear();
+        const { data: taxRows } = await client
+            .from('tax_configurations')
+            .select('tax_type, rate, min_base, city')
+            .eq('year', year)
+            .eq('is_active', true);
+
+        const taxes: TaxRates = {};
+        for (const t of (taxRows ?? []) as Array<{ tax_type: string; rate: number; min_base: number; city: string | null }>) {
+            if (t.tax_type === 'RETEICA' && t.city && t.city !== party?.city) continue;
+            const key = t.tax_type as keyof TaxRates;
+            if (taxes[key] && t.city == null) continue;
+            taxes[key] = { rate: Number(t.rate) || 0, min_base: Number(t.min_base) || 0 };
+        }
+
+        // IVA por línea: tax_config puede venir como objeto {rate} (shape de
+        // getDocumentById) o como arreglo; se contemplan ambos y, si no, el fallback.
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const lineIva = (l: any): number => {
+            const tc = l.tax_config;
+            if (Array.isArray(tc) && tc.length > 0 && Number.isFinite(Number(tc[0]?.rate))) return Number(tc[0].rate);
+            if (tc && typeof tc === 'object' && 'rate' in tc && Number.isFinite(Number((tc as { rate: unknown }).rate))) return Number((tc as { rate: number }).rate);
+            return resolveLineIvaRate(tc, l.product?.tax_category);
+        };
+
+        const result = buildSalesEntry(
+            {
+                doc_kind: 'FV',
+                payment_form: paymentForm,
+                taxpayer_code: taxpayerCode,
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                lines: docLines.map((l: any) => ({
+                    qty: Number(l.qty) || 0,
+                    unit_price: Number(l.unit_price) || 0,
+                    iva_rate: lineIva(l),
+                    is_freight: isFreightLine(l.product?.sku, l.description),
+                })),
+            },
+            (ruleRows ?? []) as AccountingRule[],
+            taxes,
+        );
+
+        const r2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+        const { retefuente, reteica, reteiva } = result.totals;
+        return { retefuente, reteica, reteiva, total: r2(retefuente + reteica + reteiva) };
+    },
+
+    /**
      * Contabiliza una venta: calcula el asiento con previewSalesEntry y lo guarda.
      * La simulación usa el MISMO cálculo, por eso el borrador está separado.
      */

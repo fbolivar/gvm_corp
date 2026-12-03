@@ -70,6 +70,8 @@ interface DocumentDetailProps {
     shippedByProduct?: Record<string, number>;
     /** Nombre del vendedor/comercial responsable (se imprime en cotización y pedido). */
     commercialName?: string | null;
+    /** Retención informativa (la practica el cliente al pago); se imprime en el PDF. */
+    withholdings?: { retefuente: number; reteica: number; reteiva: number; total: number } | null;
 }
 
 /** Extrae la tasa de IVA (%) desde el tax_config de una línea (array u objeto). */
@@ -86,7 +88,7 @@ function ivaRateOf(taxConfig: unknown): number {
     return 0;
 }
 
-export function DocumentDetail({ document, relatedDocuments, tenantInfo, dianResolution, shippedByProduct, commercialName }: DocumentDetailProps) {
+export function DocumentDetail({ document, relatedDocuments, tenantInfo, dianResolution, shippedByProduct, commercialName, withholdings }: DocumentDetailProps) {
     const router = useRouter();
     const [ConfirmDialogEl, confirmFn] = useConfirm();
     const [processing, setProcessing] = useState(false);
@@ -373,7 +375,7 @@ export function DocumentDetail({ document, relatedDocuments, tenantInfo, dianRes
                     {/* Botón PDF — disponible para todos los tipos */}
                     <Button
                         variant="outline"
-                        onClick={() => documentPdfService.generatePdf(document, tenantInfo, dianResolution, commercialName)}
+                        onClick={() => documentPdfService.generatePdf(document, tenantInfo, dianResolution, commercialName, withholdings)}
                         className="h-11 rounded-xl border-slate-100 bg-white shadow-sm px-4 font-black text-slate-400 hover:text-slate-900 hover:bg-slate-50 transition-all text-[10px] uppercase tracking-widest"
                     >
                         <FileDown className="mr-3 h-4 w-4" /> PDF

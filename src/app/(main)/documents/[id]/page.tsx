@@ -4,6 +4,7 @@ import { DocumentDetail } from '@/features/documents/components/DocumentDetail';
 import { DocumentAuditTrail } from '@/features/documents/components/DocumentAuditTrail';
 import { DocumentQuickNav, type QuickNavSibling } from '@/features/documents/components/DocumentQuickNav';
 import { settingsService } from '@/features/settings/services/settingsService';
+import { accountingService } from '@/features/accounting/services/accountingService';
 import { notFound } from 'next/navigation';
 
 const DOC_TYPE_LABELS: Record<string, string> = {
@@ -83,6 +84,19 @@ export default async function DocumentDetailPage({ params }: PageProps) {
             return { id: r.id as string, number: (r.number as string) ?? null, party };
         });
 
+        // Retención INFORMATIVA (lo que el cliente le practicará a GVM al pago):
+        // se imprime en cotización/pedido/factura/ND con leyenda "valor informativo".
+        // Se practica de verdad desde el go-live; aquí es solo informativa.
+        let withholdings: { retefuente: number; reteica: number; reteiva: number; total: number } | null = null;
+        if (['QUOTATION', 'SALES_ORDER', 'INVOICE', 'DEBIT_NOTE'].includes(document.doc_type)) {
+            try {
+                const w = await accountingService.computeInformativeWithholdings(supabase, document);
+                if (w.total > 0) withholdings = w;
+            } catch {
+                // Informativo: si falla el cálculo, no se bloquea el documento.
+            }
+        }
+
         // Fetch tenant info + DIAN resolution for PDF generation
         const tenantInfo = await settingsService.getTenantInfo(supabase);
         let dianResolution = null;
@@ -126,6 +140,7 @@ export default async function DocumentDetailPage({ params }: PageProps) {
                     dianResolution={dianResolution}
                     shippedByProduct={shippedByProduct}
                     commercialName={commercialName}
+                    withholdings={withholdings}
                 />
                 <DocumentAuditTrail client={supabase} documentId={id} />
             </div>

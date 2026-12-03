@@ -108,6 +108,7 @@ export const documentPdfService = {
         tenant?: TenantPdfInfo | null,
         resolution?: DianResolutionPdfInfo | null,
         commercialName?: string | null,
+        withholdings?: { retefuente: number; reteica: number; reteiva: number; total: number } | null,
     ) {
         const doc = new jsPDF('p', 'mm', 'letter');
         const pw = doc.internal.pageSize.width;
@@ -431,6 +432,39 @@ export const documentPdfService = {
         doc.text(`$ ${fmtInt(total)}`, totalsX + totalsW - 2.5, ty + 5.6, { align: 'right' });
 
         y = Math.max(y + 24, ty + 8.5) + 6;
+
+        // =====================================================
+        // RETENCIÓN INFORMATIVA (la practica el cliente al pago)
+        // =====================================================
+        if (withholdings && withholdings.total > 0 && document.doc_type !== 'CREDIT_NOTE') {
+            const w = withholdings;
+            const parts: string[] = [];
+            if (w.retefuente > 0) parts.push(`Retefuente: $ ${fmtInt(w.retefuente)}`);
+            if (w.reteica > 0) parts.push(`ReteICA: $ ${fmtInt(w.reteica)}`);
+            if (w.reteiva > 0) parts.push(`ReteIVA: $ ${fmtInt(w.reteiva)}`);
+            const neto = total - w.total;
+            const boxH = 15;
+            doc.setFillColor(...SOFT);
+            doc.setDrawColor(...PRIMARY);
+            doc.setLineWidth(0.3);
+            doc.roundedRect(M, y, CW, boxH, 2, 2, 'FD');
+            doc.setFontSize(6.5);
+            doc.setFont('helvetica', 'bold');
+            doc.setTextColor(...MUTED);
+            doc.text('RETENCIONES INFORMATIVAS', M + 4, y + 4.5);
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(6);
+            doc.text('Las practica el cliente al momento del pago. Valor informativo; se aplica con la facturación.', M + 46, y + 4.5);
+            doc.setFontSize(8);
+            doc.setFont('helvetica', 'normal');
+            doc.setTextColor(...INK);
+            doc.text(parts.join('      ·      '), M + 4, y + 9.4);
+            doc.setFont('helvetica', 'bold');
+            doc.setTextColor(...PRIMARY);
+            doc.text(`Total retención: $ ${fmtInt(w.total)}`, M + 4, y + 13);
+            doc.text(`Neto estimado a recibir: $ ${fmtInt(neto)}`, M + 60, y + 13);
+            y += boxH + 5;
+        }
 
         // =====================================================
         // OBSERVACIONES FINALES (pedidos ya cerrados)
