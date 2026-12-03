@@ -1,5 +1,6 @@
 import jsPDF from 'jspdf';
 import autoTable, { Styles } from 'jspdf-autotable';
+import QRCode from 'qrcode';
 import { Document, DocumentLine } from '../types';
 import { numberToWords } from '@/shared/utils/numberToWords';
 
@@ -263,8 +264,8 @@ export const documentPdfService = {
             if (showEntrega) rightFields.push(['Entrega aprox.', fmtDate(document.expected_delivery_date), 30]);
         }
 
-        const rowStep = 6;
-        const firstRowY = 6;
+        const rowStep = 5;
+        const firstRowY = 5.5;
         const gridRows = Math.max(leftFields.length, rightFields.length);
         const fieldsBottom = firstRowY + (gridRows - 1) * rowStep + 2; // relativo a y
 
@@ -273,8 +274,8 @@ export const documentPdfService = {
         const conceptText = (document.notes_public || '').trim();
         doc.setFontSize(8.5);
         const conceptLines: string[] = conceptText ? (doc.splitTextToSize(conceptText, CW - 42) as string[]) : [];
-        const conceptTop = fieldsBottom + 5; // relativo a y
-        const clientH = conceptText ? (conceptTop + conceptLines.length * 4 + 3) : (fieldsBottom + 3);
+        const conceptTop = fieldsBottom + 3; // relativo a y
+        const clientH = conceptText ? (conceptTop + conceptLines.length * 3.8 + 2) : (fieldsBottom + 2);
 
         doc.setFillColor(...SOFT);
         doc.setDrawColor(...LINE);
@@ -304,7 +305,7 @@ export const documentPdfService = {
             doc.text(conceptLines, lx + 34, cy);
         }
 
-        y += clientH + 5;
+        y += clientH + 3;
 
         // =====================================================
         // TABLA DE ÍTEMS
@@ -525,6 +526,82 @@ export const documentPdfService = {
         }
 
         // =====================================================
+        // 🔐 BLOQUE DE VALIDACIÓN DIAN (QR + CUFE legible)
+        // Representación gráfica de la factura electrónica. Solo aparece si el
+        // documento ya fue emitido (tiene CUFE). Va aquí, junto a los totales, para
+        // que quepa en la primera página en una factura normal.
+        // =====================================================
+        const ed = document.electronic_document;
+        if (ed?.cufe) {
+            // Número oficial que asignó el proveedor/DIAN (viene en el response del PT).
+            // `dian_response` no está en el tipo Zod (el usado por los formularios),
+            // pero sí llega del select `electronic_documents(*)`: se lee con un cast local.
+            let officialNumber: string | null = null;
+            try {
+                const raw = (ed as unknown as { dian_response?: unknown }).dian_response;
+                const r = typeof raw === 'string' ? JSON.parse(raw) : (raw as Record<string, unknown> | null);
+                const data = (r?.data ?? r) as { number?: string } | null;
+                officialNumber = data?.number ?? null;
+            } catch { /* response no parseable: el CUFE sigue siendo la referencia válida */ }
+
+            const isProd = String(ed.environment || '').toUpperCase() === 'PRODUCTION';
+            const dianHost = isProd ? 'catalogo-vpfe.dian.gov.co' : 'catalogo-vpfe-hab.dian.gov.co';
+
+            const dBoxH = 22;
+            if (y + dBoxH + 6 > doc.internal.pageSize.height - M) { doc.addPage(); y = M; }
+            const boxY = y;
+
+            doc.setFillColor(...SOFT);
+            doc.setDrawColor(...LINE);
+            doc.setLineWidth(0.3);
+            doc.roundedRect(M, boxY, CW, dBoxH, 2, 2, 'FD');
+
+            // Código QR de verificación ante la DIAN.
+            if (ed.qr_data) {
+                try {
+                    const qrUrl = await QRCode.toDataURL(ed.qr_data, { margin: 0, width: 220, errorCorrectionLevel: 'M' });
+                    doc.addImage(qrUrl, 'PNG', M + 3, boxY + 3, 16, 16);
+                } catch { /* si el QR falla, el bloque sigue mostrando el CUFE */ }
+            }
+
+            const tx = M + 23;
+            doc.setFontSize(7.5);
+            doc.setFont('helvetica', 'bold');
+            doc.setTextColor(...PRIMARY);
+            doc.text(
+                isProd ? 'FACTURA ELECTRÓNICA VALIDADA POR LA DIAN'
+                       : 'FACTURA ELECTRÓNICA · VALIDADA DIAN (AMBIENTE DE PRUEBAS)',
+                tx, boxY + 5,
+            );
+
+            let dty = boxY + 9.5;
+            if (officialNumber) {
+                doc.setFontSize(6.5);
+                doc.setFont('helvetica', 'bold');
+                doc.setTextColor(...MUTED);
+                doc.text(`No. autorizado DIAN: ${officialNumber}`, tx, dty);
+                dty += 4;
+            }
+
+            doc.setFontSize(6);
+            doc.setFont('helvetica', 'bold');
+            doc.setTextColor(...MUTED);
+            doc.text('CUFE:', tx, dty);
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(6.5);
+            doc.setTextColor(...INK);
+            const cufeLines = doc.splitTextToSize(ed.cufe, CW - 42) as string[];
+            doc.text(cufeLines, tx + 10, dty);
+
+            doc.setFontSize(5.5);
+            doc.setFont('helvetica', 'normal');
+            doc.setTextColor(...MUTED);
+            doc.text(`Verifique esta factura escaneando el QR en ${dianHost}`, tx, boxY + dBoxH - 2);
+
+            y = boxY + dBoxH + 3;
+        }
+
+        // =====================================================
         // DISCLAIMER (cotizaciones) + NOTA LEGAL
         // =====================================================
         if (document.doc_type === 'QUOTATION') {
@@ -572,36 +649,38 @@ export const documentPdfService = {
         const pieLegal = ic?.pie_legal || 'La presente se asemeja en todos sus efectos legales a una letra de cambio (Art. 774 C.Co, Ley 1231/2008).';
         const pieWrapped = doc.splitTextToSize(pieLegal, CW - 10) as string[];
 
-        // Salto de página si el bloque legal + el pie no caben.
+        // Salto de página si el bloque legal + el pie + el pie de contacto no caben.
+        // El cupo reservado (cushion) es el alto real del pie de contacto (~12 mm),
+        // no un margen grande: así la factura no salta de página innecesariamente.
         const pageH = doc.internal.pageSize.height;
-        const needed = legalWrapped.length * 3 + pieWrapped.length * 3.4 + 20;
+        const needed = legalWrapped.length * 2.7 + pieWrapped.length * 3 + 14;
         if (y + needed > pageH - M) { doc.addPage(); y = M; }
 
         if (legalWrapped.length) {
-            const boxH = 4 + legalWrapped.length * 3;
+            const boxH = 3.5 + legalWrapped.length * 2.7;
             doc.setFillColor(...SOFT);
             doc.setDrawColor(...LINE);
             doc.setLineWidth(0.3);
             doc.roundedRect(M, y, CW, boxH, 2, 2, 'FD');
-            doc.setFontSize(6);
+            doc.setFontSize(5.8);
             doc.setFont('helvetica', 'normal');
             doc.setTextColor(...MUTED);
-            let ly = y + 3.5;
-            for (const w of legalWrapped) { doc.text(w, M + 3, ly); ly += 3; }
-            y += boxH + 3;
+            let ly = y + 3.2;
+            for (const w of legalWrapped) { doc.text(w, M + 3, ly); ly += 2.7; }
+            y += boxH + 2.5;
         }
 
         doc.setFontSize(6.5);
         doc.setFont('helvetica', 'normal');
         doc.setTextColor(...MUTED);
-        for (const w of pieWrapped) { doc.text(w, pw / 2, y, { align: 'center' }); y += 3.4; }
-        y += 2.6;
+        for (const w of pieWrapped) { doc.text(w, pw / 2, y, { align: 'center' }); y += 3; }
+        y += 2;
 
         // Footer contacto
         doc.setDrawColor(...LINE);
         doc.setLineWidth(0.3);
         doc.line(M, y, M + CW, y);
-        y += 4.5;
+        y += 4;
         doc.setFontSize(7);
         doc.setFont('helvetica', 'bold');
         doc.setTextColor(...PRIMARY);
@@ -610,12 +689,6 @@ export const documentPdfService = {
         doc.setTextColor(...MUTED);
         const foot = [loc, company.phone ? `Tel: ${company.phone}` : '', company.email || ''].filter(Boolean).join('   ·   ');
         doc.text(foot, M, y + 4);
-
-        if (document.electronic_document?.cufe) {
-            doc.setFontSize(5);
-            doc.setTextColor(...MUTED);
-            doc.text(`CUFE: ${document.electronic_document.cufe}`, M, y + 8.5);
-        }
 
         const docNum = document.number || 'SIN-NUMERO';
         doc.save(`${document.doc_type}_${docNum}.pdf`);
