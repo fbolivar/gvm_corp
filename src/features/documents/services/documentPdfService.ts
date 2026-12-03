@@ -228,9 +228,12 @@ export const documentPdfService = {
         // vendedor y, el pedido, la fecha de entrega aproximada. Petición del
         // contador (no aplica a factura/NC, cuya estructura no cambia).
         const isSaleInfoDoc = document.doc_type === 'QUOTATION' || document.doc_type === 'SALES_ORDER';
+        const isFiscalDoc = document.doc_type === 'INVOICE' || document.doc_type === 'CREDIT_NOTE' || document.doc_type === 'DEBIT_NOTE';
         const vendedor = (commercialName || '').trim();
-        const showVendedor = isSaleInfoDoc && !!vendedor;
+        const showVendedor = !isPurchaseDoc && !!vendedor;
         const showEntrega = document.doc_type === 'SALES_ORDER' && !!document.expected_delivery_date;
+        const dueDate = document.due_date ? fmtDate(document.due_date) : '';
+        const warehouseName = ((document.warehouse as { name?: string } | undefined)?.name || '').trim();
 
         const colGap = 8;
         const colW = (CW - colGap) / 2;
@@ -246,11 +249,19 @@ export const documentPdfService = {
         ];
         const rightFields: [string, string, number?][] = [
             ['Teléfono', document.party?.phone || ''],
-            ['Fecha', fmtDate(document.issue_date)],
-            ['Forma de pago', 'Contado', 30],
+            [isFiscalDoc ? 'Fecha factura' : 'Fecha', fmtDate(document.issue_date), 24],
         ];
-        if (showVendedor) rightFields.push(['Vendedor', vendedor, 22]);
-        if (showEntrega) rightFields.push(['Entrega aprox.', fmtDate(document.expected_delivery_date), 30]);
+        if (isFiscalDoc) {
+            // La factura muestra SIEMPRE estos campos (como WorldOffice); "-" si faltan.
+            rightFields.push(['Vencimiento', dueDate || fmtDate(document.issue_date), 24]);
+            rightFields.push(['Forma de pago', 'Contado', 30]);
+            rightFields.push(['Vendedor', vendedor, 22]);
+            rightFields.push(['Sucursal', warehouseName, 22]);
+        } else {
+            rightFields.push(['Forma de pago', 'Contado', 30]);
+            if (showVendedor) rightFields.push(['Vendedor', vendedor, 22]);
+            if (showEntrega) rightFields.push(['Entrega aprox.', fmtDate(document.expected_delivery_date), 30]);
+        }
 
         const rowStep = 6;
         const firstRowY = 6;
@@ -261,7 +272,7 @@ export const documentPdfService = {
         // DEBAJO de todos los campos para no solaparse con las filas extra.
         const conceptText = (document.notes_public || '').trim();
         doc.setFontSize(8.5);
-        const conceptLines: string[] = conceptText ? (doc.splitTextToSize(conceptText, CW - 30) as string[]) : [];
+        const conceptLines: string[] = conceptText ? (doc.splitTextToSize(conceptText, CW - 42) as string[]) : [];
         const conceptTop = fieldsBottom + 5; // relativo a y
         const clientH = conceptText ? (conceptTop + conceptLines.length * 4 + 3) : (fieldsBottom + 3);
 
@@ -288,9 +299,9 @@ export const documentPdfService = {
         if (conceptText) {
             const cy = y + conceptTop;
             doc.setFontSize(6.5); doc.setFont('helvetica', 'bold'); doc.setTextColor(...MUTED);
-            doc.text('CONCEPTO', lx, cy);
+            doc.text('POR CONCEPTO DE', lx, cy);
             doc.setFontSize(8.5); doc.setFont('helvetica', 'normal'); doc.setTextColor(...INK);
-            doc.text(conceptLines, lx + 20, cy);
+            doc.text(conceptLines, lx + 34, cy);
         }
 
         y += clientH + 5;
@@ -306,17 +317,20 @@ export const documentPdfService = {
         const hideLote = isSaleInfoDoc;
         type RowCtx = { i: number; line: DocumentLine; sku: string; qty: number; price: number; iva: number; ivaAmt: number; total: number };
         const cols: { title: string; style: Partial<Styles>; render: (ctx: RowCtx) => string }[] = [
-            { title: '#', style: { halign: 'center', cellWidth: 8 }, render: ({ i }) => String(i + 1) },
-            { title: 'Código', style: { cellWidth: 22, fontStyle: 'bold' }, render: ({ sku }) => sku },
+            { title: '#', style: { halign: 'center', cellWidth: 7 }, render: ({ i }) => String(i + 1) },
+            { title: 'Código', style: { cellWidth: 20, fontStyle: 'bold' }, render: ({ sku }) => sku },
             { title: 'Descripción', style: { cellWidth: 'auto' }, render: ({ line }) => line.description || '' },
-            { title: 'Cant.', style: { halign: 'right', cellWidth: 15 }, render: ({ qty }) => fmtInt(qty) },
-            ...(hideLote ? [] : [{ title: 'Lote', style: { halign: 'center', cellWidth: 22, minCellHeight: 9 } as Partial<Styles>, render: () => '' }]),
-            { title: 'U. Med', style: { halign: 'center', cellWidth: 12 }, render: () => 'Und.' },
-            { title: 'Vr Unitario', style: { halign: 'right', cellWidth: 20 }, render: ({ price }) => fmtInt(price) },
-            { title: 'IVA', style: { halign: 'center', cellWidth: 12 }, render: ({ iva }) => `${iva}%` },
-            { title: 'Vr IVA', style: { halign: 'right', cellWidth: 18 }, render: ({ ivaAmt }) => fmtInt(ivaAmt) },
-            { title: 'Dcto %', style: { halign: 'center', cellWidth: 11 }, render: () => '0' },
-            { title: 'Total', style: { halign: 'right', cellWidth: 24, fontStyle: 'bold' }, render: ({ line, total }) => fmtInt(Number(line.line_total) || total) },
+            { title: 'Cant.', style: { halign: 'right', cellWidth: 13 }, render: ({ qty }) => fmtInt(qty) },
+            ...(hideLote ? [] : [
+                { title: 'Lote', style: { halign: 'center', cellWidth: 16, minCellHeight: 9 } as Partial<Styles>, render: () => '' },
+                { title: 'F. Venc.', style: { halign: 'center', cellWidth: 16, minCellHeight: 9 } as Partial<Styles>, render: () => '' },
+            ]),
+            { title: 'U. Med', style: { halign: 'center', cellWidth: 10 }, render: () => 'Und.' },
+            { title: 'Vr Unitario', style: { halign: 'right', cellWidth: 18 }, render: ({ price }) => fmtInt(price) },
+            { title: 'IVA', style: { halign: 'center', cellWidth: 10 }, render: ({ iva }) => `${iva}%` },
+            { title: 'Vr IVA', style: { halign: 'right', cellWidth: 16 }, render: ({ ivaAmt }) => fmtInt(ivaAmt) },
+            { title: 'Dcto %', style: { halign: 'center', cellWidth: 10 }, render: () => '0' },
+            { title: 'Total', style: { halign: 'right', cellWidth: 22, fontStyle: 'bold' }, render: ({ line, total }) => fmtInt(Number(line.line_total) || total) },
         ];
 
         let calcSubtotal = 0;
