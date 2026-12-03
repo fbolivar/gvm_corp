@@ -1,5 +1,130 @@
 import { SupabaseClient } from '@supabase/supabase-js';
 import { Document } from '@/features/documents/types';
+import { getEInvoiceProvider } from './einvoice/factory';
+import type { FactusProvider, EInvoicePayload, EInvoiceParty } from './einvoice/factusProvider';
+import { resolvePaymentForm } from '@/features/accounting/services/salesAccountingEngine';
+
+// Homologación mínima de municipios a código DIVIPOLA (5 dígitos) para las sedes
+// y clientes frecuentes de GVM; por defecto Bogotá (11001).
+const DIVIPOLA: Record<string, string> = {
+    'bogota': '11001', 'bogotá': '11001', 'bogota d.c.': '11001', 'bogotá, d.c.': '11001', 'bogota dc': '11001',
+    'medellin': '05001', 'medellín': '05001', 'rionegro': '05615', 'la ceja': '05376',
+    'entrerrios': '05264', 'entrerríos': '05264', 'fomeque': '25279', 'fómeque': '25279',
+};
+function cityToDivipola(city?: string | null): string {
+    return DIVIPOLA[(city || '').trim().toLowerCase()] || '11001';
+}
+function mapTaxRegime(t?: string | null): EInvoiceParty['taxRegime'] {
+    const s = (t || '').toUpperCase();
+    if (s.includes('GC') || s.includes('GRAN')) return 'gran_contribuyente';
+    if (s.includes('SIMPLE')) return 'regimen_simple';
+    if (s.includes('NO_RESP') || s.includes('NO RESP')) return 'no_responsable_iva';
+    return 'responsable_iva';
+}
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function lineIvaRate(l: any): number {
+    const tc = l.tax_config;
+    if (Array.isArray(tc) && tc.length > 0 && Number.isFinite(Number(tc[0]?.rate))) return Number(tc[0].rate);
+    if (tc && typeof tc === 'object' && 'rate' in tc && Number.isFinite(Number(tc.rate))) return Number(tc.rate);
+    return 0;
+}
+
+/** Documento GVM -> payload NEUTRO de facturación electrónica. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function buildEInvoicePayload(doc: any, resolution: any, mode: 'pruebas' | 'produccion'): EInvoicePayload {
+    const party = doc.party || {};
+    const isPerson = party.party_type === 'PERSON' || party.party_type === 'natural';
+    return {
+        documentId: doc.id,
+        resolution: { providerRef: resolution?.provider_ref ?? null },
+        paymentMeans: resolvePaymentForm(doc.payment_form, party.payment_term_days) === 'CREDITO' ? 'credito' : 'contado',
+        paymentMethodCode: '10',
+        dueDate: doc.due_date || null,
+        customer: {
+            personType: isPerson ? 'natural' : 'juridica',
+            idDocumentType: isPerson ? 'cc' : 'nit',
+            idNumber: String(party.doc_number || '222222222222'),
+            dv: party.dv || null,
+            taxRegime: mapTaxRegime(party.taxpayer_type),
+            fiscalResponsibilities: isPerson ? ['R-99-PN'] : ['O-47'],
+            legalName: party.legal_name || 'Consumidor Final',
+            address: party.address || null,
+            email: party.email || null,
+            phone: party.phone || null,
+            municipalityCode: cityToDivipola(party.city),
+        },
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        lines: (doc.lines || []).map((l: any, i: number) => ({
+            position: i + 1,
+            description: l.description || 'Producto',
+            quantity: Number(l.qty) || 0,
+            unitPrice: Number(l.unit_price) || 0,
+            discountAmount: 0,
+            taxRate: lineIvaRate(l),
+        })),
+        totals: { total: Number(doc.total) || 0 },
+        notes: doc.notes_public || null,
+        mode,
+    };
+}
+
+/** Emisión REAL a través del proveedor tecnológico (Factus). */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function emitViaProvider(client: SupabaseClient, doc: any, provider: FactusProvider) {
+    const { data: resolution } = await client
+        .from('dian_resolutions')
+        .select('*')
+        .eq('tenant_id', doc.tenant_id)
+        .eq('doc_type', doc.doc_type === 'CREDIT_NOTE' ? 'CREDIT_NOTE' : 'INVOICE')
+        .not('provider_ref', 'is', null)
+        .eq('is_active', true)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+    if (!resolution) {
+        throw new Error('No hay una resolución DIAN con el rango de Factus (provider_ref) configurado para este tipo de documento.');
+    }
+
+    const mode: 'pruebas' | 'produccion' = provider.isSandbox ? 'pruebas' : 'produccion';
+    const payload = buildEInvoicePayload(doc, resolution, mode);
+    const result = await provider.issue(payload);
+
+    await client.from('electronic_documents').upsert({
+        document_id: doc.id,
+        tenant_id: doc.tenant_id,
+        environment: provider.isSandbox ? 'SANDBOX' : 'PRODUCTION',
+        cufe: result.cufe,
+        qr_data: result.qrData,
+        dian_status: result.status === 'aceptado' ? 'ACCEPTED' : 'REJECTED',
+        xml_content: result.xml,
+        dian_response: JSON.stringify(result.raw ?? {}).slice(0, 20000),
+        sent_at: new Date().toISOString(),
+        accepted_at: result.status === 'aceptado' ? (result.validatedAt || new Date().toISOString()) : null,
+        rejected_at: result.status === 'rechazado' ? new Date().toISOString() : null,
+    }, { onConflict: 'document_id' });
+
+    if (result.status !== 'aceptado') {
+        return { error: `La DIAN rechazó la factura: ${result.rejectMessage || result.rejectCode || 'documento inválido'}` };
+    }
+
+    // Aceptada: consumir stock (mejor esfuerzo; la factura ya es legal, no se bloquea).
+    if (['INVOICE', 'DOC_SUPPORT'].includes(doc.doc_type)) {
+        try { await client.rpc('consume_stock_for_document', { p_doc_id: doc.id }); }
+        catch (e) { console.error('[Factus] stock no consumido:', e instanceof Error ? e.message : e); }
+    }
+    await client.from('documents').update({ status: 'ACCEPTED' }).eq('id', doc.id);
+
+    return {
+        success: true,
+        providerResponse: {
+            status: 'ACCEPTED',
+            environment: provider.isSandbox ? 'SANDBOX' : 'PRODUCTION',
+            number: result.providerDocumentId,
+            cufe: result.cufe,
+            qrCode: result.qrData,
+        },
+    };
+}
 
 /**
  * Servicio que simula la integración con un Proveedor Tecnológico (Ej. Alegra, Siigo, Dataico).
@@ -109,6 +234,14 @@ export const providerIntegrationService = {
             .single();
 
         if (error || !doc) throw new Error("Documento no encontrado");
+
+        // 0. EMISIÓN REAL por el Proveedor Tecnológico (Factus) si hay credenciales
+        // (EINVOICE_* en el servidor). Sin credenciales → cae al mock de abajo, así
+        // el entorno local/sin PT sigue funcionando.
+        const provider = getEInvoiceProvider();
+        if (provider) {
+            return await emitViaProvider(client, doc, provider);
+        }
 
         // 2. CONSUMIR STOCK FEFO (solo facturas/doc soporte con inventario)
         // Si el RPC falla (stock insuficiente, línea sin bodega, etc.), aborta la emisión.

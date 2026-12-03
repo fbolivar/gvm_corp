@@ -526,6 +526,7 @@
     "id",
     "is_active",
     "prefix",
+    "provider_ref",
     "resolution_date",
     "resolution_number",
     "start_date",
