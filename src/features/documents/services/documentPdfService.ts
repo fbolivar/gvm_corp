@@ -401,42 +401,62 @@ export const documentPdfService = {
         doc.setTextColor(...INK);
         doc.text(doc.splitTextToSize(numberToWords(total), leftBoxW - 8), M + 4, y + 11);
 
-        // Derecha: desglose
-        const rows: { l: string; v: string; strong?: boolean }[] = [
+        // Derecha: desglose. La FACTURA replica la estructura de WorldOffice
+        // (petición del contador): Subtotal · Descuento · IVA · TOTAL DE LA
+        // OPERACIÓN · Retefuente · ReteIVA · ReteICA · TOTAL MENOS RETENCIONES.
+        // Los demás documentos conservan "TOTAL A PAGAR".
+        const isFiscalInvoice = document.doc_type === 'INVOICE';
+        const wh = withholdings;
+        type TRow = { l: string; v: string };
+        let ty = y;
+        const rowH = 5.2;
+        const bigH = 8.5;
+        const drawRows = (rws: TRow[]) => {
+            for (const r of rws) {
+                doc.setDrawColor(...LINE); doc.setLineWidth(0.2);
+                doc.line(totalsX, ty + rowH, totalsX + totalsW, ty + rowH);
+                doc.setFontSize(8); doc.setFont('helvetica', 'normal'); doc.setTextColor(...MUTED);
+                doc.text(r.l, totalsX + 2, ty + 3.6);
+                doc.setTextColor(...INK);
+                doc.text(r.v, totalsX + totalsW - 2, ty + 3.6, { align: 'right' });
+                ty += rowH;
+            }
+        };
+        const drawBig = (label: string, value: string, fill: RGB) => {
+            ty += 1;
+            doc.setFillColor(...fill);
+            doc.roundedRect(totalsX, ty, totalsW, bigH, 2, 2, 'F');
+            doc.setFontSize(7.6); doc.setFont('helvetica', 'bold'); doc.setTextColor(...WHITE);
+            doc.text(label, totalsX + 2.5, ty + 5.6);
+            doc.text(`$ ${value}`, totalsX + totalsW - 2.5, ty + 5.6, { align: 'right' });
+            ty += bigH;
+        };
+
+        drawRows([
             { l: 'Subtotal', v: fmtInt(subtotal) },
             { l: 'Descuento', v: fmtInt(0) },
             { l: 'IVA', v: fmtInt(taxes) },
-        ];
-        let ty = y;
-        const rowH = 5.2;
-        for (const r of rows) {
-            doc.setDrawColor(...LINE);
-            doc.setLineWidth(0.2);
-            doc.line(totalsX, ty + rowH, totalsX + totalsW, ty + rowH);
-            doc.setFontSize(8);
-            doc.setFont('helvetica', 'normal');
-            doc.setTextColor(...MUTED);
-            doc.text(r.l, totalsX + 2, ty + 3.6);
-            doc.setTextColor(...INK);
-            doc.text(r.v, totalsX + totalsW - 2, ty + 3.6, { align: 'right' });
-            ty += rowH;
+        ]);
+        if (isFiscalInvoice) {
+            drawBig('TOTAL DE LA OPERACIÓN', fmtInt(total), PRIMARY);
+            drawRows([
+                { l: 'Retefuente', v: fmtInt(wh?.retefuente ?? 0) },
+                { l: 'ReteIVA', v: fmtInt(wh?.reteiva ?? 0) },
+                { l: 'ReteICA', v: fmtInt(wh?.reteica ?? 0) },
+            ]);
+            drawBig('TOTAL MENOS RETENCIONES', fmtInt(total - (wh?.total ?? 0)), ACCENT);
+        } else {
+            drawBig('TOTAL A PAGAR', fmtInt(total), PRIMARY);
         }
-        // Total a pagar destacado
-        ty += 1;
-        doc.setFillColor(...PRIMARY);
-        doc.roundedRect(totalsX, ty, totalsW, 8.5, 2, 2, 'F');
-        doc.setFontSize(9);
-        doc.setFont('helvetica', 'bold');
-        doc.setTextColor(...WHITE);
-        doc.text('TOTAL A PAGAR', totalsX + 2.5, ty + 5.6);
-        doc.text(`$ ${fmtInt(total)}`, totalsX + totalsW - 2.5, ty + 5.6, { align: 'right' });
 
-        y = Math.max(y + 24, ty + 8.5) + 6;
+        y = Math.max(y + 24, ty) + 6;
 
         // =====================================================
         // RETENCIÓN INFORMATIVA (la practica el cliente al pago)
         // =====================================================
-        if (withholdings && withholdings.total > 0 && document.doc_type !== 'CREDIT_NOTE') {
+        // En la FACTURA la retención ya va en el bloque de totales (estilo WO); el
+        // recuadro informativo queda para cotización, pedido y nota débito.
+        if (withholdings && withholdings.total > 0 && ['QUOTATION', 'SALES_ORDER', 'DEBIT_NOTE'].includes(document.doc_type)) {
             const w = withholdings;
             const parts: string[] = [];
             if (w.retefuente > 0) parts.push(`Retefuente: $ ${fmtInt(w.retefuente)}`);
