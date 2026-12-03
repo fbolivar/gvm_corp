@@ -104,7 +104,10 @@ function itemBody(l: EInvoiceLine): Record<string, unknown> {
     price: money(l.unitPrice),
     unit_measure_code: DEFAULT_UNIT_MEASURE,
     standard_code: '999',
-    taxes: Number(l.taxRate) > 0 ? [{ code: '01', rate: money(l.taxRate) }] : [],
+    // Factus exige SIEMPRE el arreglo taxes, incluso para IVA 0% (exento/gravado al 0%):
+    // enviar código 01 (IVA) con la tarifa real (0.00 cuando no hay IVA) evita el
+    // rechazo "El campo items.0.taxes es obligatorio".
+    taxes: [{ code: '01', rate: money(l.taxRate) }],
   };
 }
 
