@@ -2,7 +2,21 @@
 
 import { createClient } from '@/lib/supabase/server';
 import { settingsService } from '@/features/settings/services/settingsService';
+import { canViewModule } from '@/shared/lib/moduleGuard';
+import { insufficientStockMessage } from '@/features/inventory/utils/stockGuard';
 import { z } from 'zod';
+
+const SCANNER_MODULE_KEY = 'inventory:scanner';
+
+/**
+ * ¿El usuario autenticado puede usar el escáner de inventario?
+ * Permiso independiente (sembrado en role_permissions como 'inventory:scanner').
+ * Lo usa el botón flotante para mostrarse u ocultarse; la autorización REAL se
+ * aplica en `registerScanMovement` (abajo), no solo ocultando el botón.
+ */
+export async function canUseInventoryScanner(): Promise<boolean> {
+    return canViewModule(SCANNER_MODULE_KEY);
+}
 
 /**
  * Registro de entrada/salida de inventario por escáner (carga masiva del go-live).
@@ -35,6 +49,12 @@ export async function registerScanMovement(
     const supabase = await createClient();
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) return { error: 'No autenticado' };
+
+    // Autorización: el escáner es un permiso independiente (Bodega + Admin).
+    // La barrera vive aquí, no solo en el botón oculto del cliente.
+    if (!(await canViewModule(SCANNER_MODULE_KEY))) {
+        return { error: 'No tienes permiso para registrar movimientos con el escáner.' };
+    }
 
     const parsed = schema.safeParse(input);
     if (!parsed.success) return { error: 'Datos inválidos: ' + (parsed.error.issues[0]?.message ?? '') };
@@ -98,6 +118,32 @@ export async function registerScanMovement(
             .maybeSingle();
         if (!lot || lot.product_id !== productId || lot.warehouse_id !== warehouseId) {
             return { error: 'El lote seleccionado no corresponde al producto o la bodega.' };
+        }
+    }
+
+    // GUARD DE SALIDA: no permitir sacar más de lo que hay (antes quedaba en
+    // negativo en silencio). Se valida contra el lote si lo hay, o contra la
+    // existencia de la bodega (vista product_stock) si es sin lote.
+    if (type === 'OUT') {
+        if (finalLotId) {
+            const { data: lotRow } = await supabase
+                .from('product_lots')
+                .select('qty, lot_number')
+                .eq('id', finalLotId)
+                .maybeSingle();
+            const msg = insufficientStockMessage(lotRow?.qty as number | null, qty, {
+                lotLabel: (lotRow?.lot_number as string | null) ?? null,
+            });
+            if (msg) return { error: msg };
+        } else {
+            const { data: stockRow } = await supabase
+                .from('product_stock')
+                .select('qty')
+                .eq('product_id', productId)
+                .eq('warehouse_id', warehouseId)
+                .maybeSingle();
+            const msg = insufficientStockMessage(stockRow?.qty as number | null, qty);
+            if (msg) return { error: msg };
         }
     }
 
