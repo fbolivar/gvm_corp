@@ -314,6 +314,23 @@ export function DocumentForm({ parties, products, warehouses = [], initialData, 
                 toast.error('Precio por debajo del margen mínimo:\n' + viol.join('\n'));
                 return false;
             }
+
+            // Aviso (NO bloquea): líneas por debajo del costo. Decisión del cliente
+            // (2026-12-10): solo advertir, para permitir ventas por negociación especial.
+            const below: string[] = [];
+            for (const l of (data.lines || []) as any[]) {
+                if (!l.product_id) continue;
+                const p = products.find(pr => pr.id === l.product_id) as any;
+                if (!p) continue;
+                const cost = Number(p.cost) || 0;
+                const price = Number(l.unit_price) || 0;
+                if (cost > 0 && price > 0 && price < cost - 0.5) {
+                    below.push(`${p.name}: $${price.toLocaleString('es-CO')} (costo $${cost.toLocaleString('es-CO')})`);
+                }
+            }
+            if (below.length) {
+                toast.warning('Atención: vendiendo por debajo del costo\n' + below.join('\n'));
+            }
         }
 
         let subtotal = 0; let taxes = 0;
@@ -753,11 +770,17 @@ export function DocumentForm({ parties, products, warehouses = [], initialData, 
                                                         const price = Number(form.watch(`lines.${index}.unit_price`)) || 0;
                                                         const cost = Number((prod as any)?.cost) || 0;
                                                         const margin = Number((prod as any)?.min_margin) || 0;
-                                                        if (isSale && (prod as any)?.enforce_margin && cost > 0 && margin > 0) {
+                                                        if (!isSale || cost <= 0 || price <= 0) return null;
+                                                        // Aviso estricto si el producto exige margen mínimo.
+                                                        if ((prod as any)?.enforce_margin && margin > 0) {
                                                             const minPrice = cost * (1 + margin / 100);
                                                             if (price < minPrice - 0.5) {
-                                                                return <p className="text-[10px] font-semibold text-rose-500 text-right">Mín ${Math.ceil(minPrice).toLocaleString('es-CO')} (util. {margin}%)</p>;
+                                                                return <p className="text-[10px] font-semibold text-rose-500 text-right">⚠ Mín ${Math.ceil(minPrice).toLocaleString('es-CO')} (util. {margin}%)</p>;
                                                             }
+                                                        }
+                                                        // Aviso universal: por debajo del costo (no bloquea la venta).
+                                                        if (price < cost - 0.5) {
+                                                            return <p className="text-[10px] font-semibold text-amber-600 text-right">⚠ Bajo costo (${cost.toLocaleString('es-CO')})</p>;
                                                         }
                                                         return null;
                                                     })()}

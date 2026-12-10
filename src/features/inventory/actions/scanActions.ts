@@ -34,6 +34,10 @@ const schema = z.object({
     warehouseId: z.string().uuid(),
     type: z.enum(['IN', 'OUT']),
     qty: z.coerce.number().positive().max(1e9),
+    // Costo unitario de la ENTRADA (quien sube la mercancía sube el costo, como en
+    // WorldOffice). Alimenta la valorización del movimiento y, en una entrada,
+    // actualiza el costo de la ficha del producto (usado por el aviso de "bajo costo").
+    cost: z.coerce.number().min(0).max(1e12).optional(),
     // Lote: o se elige uno existente (lotId), o se crea uno nuevo (newLotNumber +
     // expirationDate), o ninguno (producto que no maneja lote).
     lotId: z.string().uuid().nullable().optional(),
@@ -58,7 +62,7 @@ export async function registerScanMovement(
 
     const parsed = schema.safeParse(input);
     if (!parsed.success) return { error: 'Datos inválidos: ' + (parsed.error.issues[0]?.message ?? '') };
-    const { productId, warehouseId, type, qty, lotId, newLotNumber, expirationDate } = parsed.data;
+    const { productId, warehouseId, type, qty, cost, lotId, newLotNumber, expirationDate } = parsed.data;
 
     const tenant = await settingsService.getTenantInfo(supabase);
     if (!tenant?.id) return { error: 'No se encontró el tenant del usuario' };
@@ -147,17 +151,32 @@ export async function registerScanMovement(
         }
     }
 
+    // Costo: solo tiene sentido en una ENTRADA (lo que ingresa a bodega).
+    const movementCost = type === 'IN' && typeof cost === 'number' && cost > 0 ? cost : 0;
+
     const { error: movErr } = await supabase.from('inventory_movements').insert({
         product_id: productId,
         warehouse_id: warehouseId,
         type,
         qty,
+        cost: movementCost,
         lot_id: finalLotId,
         ref_doc_type: 'SCANNER',
         occurred_at: new Date().toISOString(),
     });
     if (movErr) {
         return { error: 'No se registró el movimiento: ' + (movErr.message ?? 'error desconocido') };
+    }
+
+    // "El que sube la mercancía sube el costo": en una entrada con costo, se
+    // actualiza el costo de la ficha del producto (último costo), que es el que usa
+    // el aviso de "bajo costo" al vender. No es fatal si falla (el movimiento ya quedó).
+    if (type === 'IN' && movementCost > 0) {
+        const { error: costErr } = await supabase
+            .from('products')
+            .update({ cost: movementCost })
+            .eq('id', productId);
+        if (costErr) console.error('[scan] no se pudo actualizar products.cost:', costErr.message);
     }
 
     return { success: true, lotId: finalLotId };
