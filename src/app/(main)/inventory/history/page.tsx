@@ -4,6 +4,7 @@ import { InventoryHistoryTable } from '@/features/inventory/components/Inventory
 import { redirect } from 'next/navigation';
 import { VisualReportHeader } from '@/features/accounting/components/VisualReportHeader';
 import { settingsService } from '@/features/settings/services/settingsService';
+import { canAdjustInventory } from '@/features/inventory/actions/adjustActions';
 
 export default async function InventoryHistoryPage() {
     const supabase = await createClient();
@@ -11,9 +12,10 @@ export default async function InventoryHistoryPage() {
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) redirect('/login');
 
-    const [warehouses, tenant] = await Promise.all([
+    const [warehouses, tenant, canAdjust] = await Promise.all([
         inventoryService.getWarehouses(supabase),
-        settingsService.getTenantInfo(supabase)
+        settingsService.getTenantInfo(supabase),
+        canAdjustInventory()
     ]);
 
     return (
@@ -24,7 +26,7 @@ export default async function InventoryHistoryPage() {
                 tenant={tenant}
             />
 
-            <InventoryHistoryTable warehouses={warehouses} />
+            <InventoryHistoryTable warehouses={warehouses} canAdjust={canAdjust} />
         </div>
     );
 }

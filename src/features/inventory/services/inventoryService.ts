@@ -107,7 +107,25 @@ export const inventoryService = {
             );
         }
 
-        return filteredData as any[];
+        // Marcar cuáles movimientos ya fueron ANULADOS (existe un reverso que los
+        // referencia) y cuáles SON una anulación, para pintarlos en el Historial y
+        // no ofrecer "Anular" sobre algo ya anulado.
+        const ids = (filteredData as any[]).map((m: any) => m.id).filter(Boolean);
+        let voidedSet = new Set<string>();
+        if (ids.length) {
+            const { data: voids } = await client
+                .from('inventory_movements')
+                .select('ref_doc_id')
+                .eq('ref_doc_type', 'ADJUST_VOID')
+                .in('ref_doc_id', ids);
+            voidedSet = new Set((voids ?? []).map((v: any) => v.ref_doc_id).filter(Boolean));
+        }
+
+        return (filteredData as any[]).map((m: any) => ({
+            ...m,
+            is_reversal: m.ref_doc_type === 'ADJUST_VOID',
+            is_voided: voidedSet.has(m.id),
+        }));
     },
 
     async getProductStock(client: SupabaseClient, productId: string, warehouseId?: string) {
