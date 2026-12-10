@@ -16,7 +16,10 @@ import {
     CameraOff,
     Layers,
     CalendarClock,
-    Ban
+    Ban,
+    Trash2,
+    ListChecks,
+    Plus
 } from "lucide-react"
 import {
     Dialog,
@@ -28,7 +31,7 @@ import { Button } from "@/shared/components/ui/button"
 import { Input } from "@/shared/components/ui/input"
 import { Badge } from "@/shared/components/ui/badge"
 import { createClient } from "@/lib/supabase/client"
-import { registerScanMovement } from "@/features/inventory/actions/scanActions"
+import { registerScanMovement, canUseInventoryScanner } from "@/features/inventory/actions/scanActions"
 import { toast } from "sonner"
 
 interface ScannerProduct {
@@ -40,26 +43,58 @@ interface ScannerProduct {
     uom: string
 }
 
+type LotMode = "existing" | "new" | "none"
+
+// Un renglón de la lista por registrar. La bodega y el lote se congelan al
+// agregarlo, para que registrar todo al final use exactamente lo que se escaneó.
+interface ScanLine {
+    key: string
+    product: ScannerProduct
+    type: "IN" | "OUT"
+    qty: number
+    warehouseId: string
+    warehouseName: string
+    lotMode: LotMode
+    lotLabel: string | null
+    lotId?: string | null
+    newLotNumber?: string | null
+    newLotExp?: string | null
+}
+
 const ALLOWED_PATHS = ['/inventory', '/products']
 
 export function BarcodeScanner() {
     const pathname = usePathname()
+
+    // Permiso del escáner (Bodega + Admin). null = aún no resuelto; se oculta
+    // todo hasta confirmar que el usuario puede usarlo. La barrera real está en
+    // la Server Action; esto solo evita mostrar el botón a quien no debe.
+    const [canScan, setCanScan] = useState<boolean | null>(null)
+
     const [isOpen, setIsOpen] = useState(false)
     const [scannedCode, setScannedCode] = useState("")
     const [product, setProduct] = useState<ScannerProduct | null>(null)
     const [isLoading, setIsLoading] = useState(false)
     const [qty, setQty] = useState("1")
 
-    // Lote + vencimiento (para la carga de inventario del go-live). El movimiento
-    // es la ÚNICA fuente de la cantidad; el lote solo se etiqueta en el movimiento.
+    // Lote + vencimiento. El movimiento es la ÚNICA fuente de la cantidad; el
+    // lote solo se etiqueta en el movimiento.
     const [lots, setLots] = useState<{ id: string; lot_number: string; expiration_date: string; qty: number }[]>([])
-    const [lotMode, setLotMode] = useState<"existing" | "new" | "none">("none")
+    const [lotMode, setLotMode] = useState<LotMode>("none")
     const [selectedLotId, setSelectedLotId] = useState("")
     const [newLotNumber, setNewLotNumber] = useState("")
     const [newLotExp, setNewLotExp] = useState("")
 
+    // Lista por registrar (modo carrito: escanear varias referencias seguidas).
+    const [lines, setLines] = useState<ScanLine[]>([])
+    const [isCommitting, setIsCommitting] = useState(false)
+
     const resetLot = () => {
         setLotMode("none"); setSelectedLotId(""); setNewLotNumber(""); setNewLotExp(""); setLots([])
+    }
+
+    const resetStaging = () => {
+        setProduct(null); setScannedCode(""); resetLot(); setQty("1")
     }
 
     const [isLinking, setIsLinking] = useState(false)
@@ -82,7 +117,16 @@ export function BarcodeScanner() {
     const [warehouses, setWarehouses] = useState<{ id: string; name: string }[]>([])
     const [warehouseId, setWarehouseId] = useState("")
 
-    const isVisible = ALLOWED_PATHS.some(p => pathname.startsWith(p))
+    const isVisible = canScan === true && ALLOWED_PATHS.some(p => pathname.startsWith(p))
+
+    // Resolver el permiso una vez, al entrar a una ruta donde aplica el escáner.
+    useEffect(() => {
+        const onPath = ALLOWED_PATHS.some(p => pathname.startsWith(p))
+        if (!onPath || canScan !== null) return
+        canUseInventoryScanner()
+            .then(setCanScan)
+            .catch(() => setCanScan(false)) // fail-closed: si falla, no se muestra
+    }, [pathname, canScan])
 
     useEffect(() => {
         if (!isVisible) return
@@ -97,8 +141,7 @@ export function BarcodeScanner() {
     }, [isVisible])
 
     // Lotes activos del producto en la bodega elegida (orden FEFO). Si el producto
-    // ya maneja lotes → se sugiere el próximo a vencer; si no, se asume "nuevo lote"
-    // (típico en la carga: la caja que llega trae su lote y vencimiento).
+    // ya maneja lotes → se sugiere el próximo a vencer; si no, se asume "nuevo lote".
     useEffect(() => {
         if (!product || !warehouseId) { setLots([]); return }
         const supabase = createClient()
@@ -184,9 +227,7 @@ export function BarcodeScanner() {
                 }
 
                 // ZXing lee códigos 1D (EAN/UPC/Code128…) de forma confiable TAMBIÉN en
-                // iPhone, donde el navegador NO tiene detector de códigos por hardware
-                // (por eso html5-qrcode mostraba la cámara pero no enganchaba). TRY_HARDER
-                // mejora la captura con poca luz o el código algo inclinado.
+                // iPhone, donde el navegador NO tiene detector de códigos por hardware.
                 const hints = new Map()
                 hints.set(DecodeHintType.POSSIBLE_FORMATS, [
                     BarcodeFormat.EAN_13, BarcodeFormat.EAN_8,
@@ -246,6 +287,7 @@ export function BarcodeScanner() {
 
             if (data) {
                 setProduct(data)
+                setQty("1")
                 toast.success("PRODUCTO IDENTIFICADO")
             } else {
                 setProduct(null)
@@ -303,62 +345,114 @@ export function BarcodeScanner() {
         }
     }
 
-    const handleMovement = async (type: "IN" | "OUT") => {
+    // Agrega el producto escaneado a la lista por registrar (no llama al servidor
+    // todavía). Congela bodega y lote en el renglón.
+    const addLine = (type: "IN" | "OUT") => {
         if (!product) return
         if (!warehouseId) { toast.error("Elige una bodega"); return }
         const nQty = Number(qty)
         if (!nQty || nQty <= 0) { toast.error("Cantidad inválida"); return }
 
-        // Resolver el lote según el modo elegido.
-        let lotArgs: { lotId?: string | null; newLotNumber?: string | null; expirationDate?: string | null } = {}
+        let lotLabel: string | null = null
+        let lotPayload: Pick<ScanLine, "lotId" | "newLotNumber" | "newLotExp"> = {}
         if (lotMode === "existing") {
             if (!selectedLotId) { toast.error("Elige un lote"); return }
-            lotArgs = { lotId: selectedLotId }
+            lotLabel = lots.find(l => l.id === selectedLotId)?.lot_number ?? null
+            lotPayload = { lotId: selectedLotId }
         } else if (lotMode === "new") {
             if (!newLotNumber.trim()) { toast.error("Ingresa el número de lote"); return }
             if (!newLotExp) { toast.error("Ingresa la fecha de vencimiento del lote"); return }
-            lotArgs = { newLotNumber: newLotNumber.trim(), expirationDate: newLotExp }
-        } // "none" → sin lote
+            lotLabel = newLotNumber.trim()
+            lotPayload = { newLotNumber: newLotNumber.trim(), newLotExp }
+        }
 
-        try {
-            setIsLoading(true)
-            const res = await registerScanMovement({
-                productId: product.id,
-                warehouseId,
-                type,
-                qty: nQty,
-                ...lotArgs,
-            })
-            if (res.error) { toast.error("ERROR", { description: res.error }); return }
+        const whName = warehouses.find(w => w.id === warehouseId)?.name ?? ""
+        const line: ScanLine = {
+            key: (crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`),
+            product,
+            type,
+            qty: nQty,
+            warehouseId,
+            warehouseName: whName,
+            lotMode,
+            lotLabel,
+            ...lotPayload,
+        }
+        setLines(prev => [...prev, line])
+        toast.success(type === "IN" ? "ENTRADA AGREGADA A LA LISTA" : "SALIDA AGREGADA A LA LISTA", {
+            description: `${product.name} · ${nQty} ${product.uom}${lotLabel ? ` · lote ${lotLabel}` : ""}`,
+        })
+        resetStaging()
+    }
 
-            toast.success("MOVIMIENTO REGISTRADO", {
-                description: lotMode === "none" ? undefined : `Lote ${lotMode === "new" ? newLotNumber.trim() : (lots.find(l => l.id === selectedLotId)?.lot_number ?? "")}`,
+    const removeLine = (key: string) => setLines(prev => prev.filter(l => l.key !== key))
+
+    // Registra TODOS los renglones de la lista. Los que fallan (p. ej. sin stock)
+    // se quedan en la lista con el motivo; los que pasan se quitan.
+    const commitAll = async () => {
+        if (lines.length === 0) return
+        setIsCommitting(true)
+        let ok = 0
+        const failed: ScanLine[] = []
+        const errors: string[] = []
+
+        for (const line of lines) {
+            const lotArgs =
+                line.lotMode === "existing" ? { lotId: line.lotId }
+                    : line.lotMode === "new" ? { newLotNumber: line.newLotNumber, expirationDate: line.newLotExp }
+                        : {}
+            try {
+                const res = await registerScanMovement({
+                    productId: line.product.id,
+                    warehouseId: line.warehouseId,
+                    type: line.type,
+                    qty: line.qty,
+                    ...lotArgs,
+                })
+                if (res.error) { failed.push(line); errors.push(`${line.product.sku}: ${res.error}`) }
+                else ok++
+            } catch (error: unknown) {
+                const msg = error instanceof Error ? error.message : "Error desconocido"
+                failed.push(line); errors.push(`${line.product.sku}: ${msg}`)
+            }
+        }
+
+        setLines(failed)
+        setIsCommitting(false)
+
+        if (ok > 0) toast.success(`${ok} movimiento${ok === 1 ? "" : "s"} registrado${ok === 1 ? "" : "s"}`)
+        if (failed.length > 0) {
+            toast.error(`${failed.length} no se registr${failed.length === 1 ? "ó" : "aron"}`, {
+                description: errors.slice(0, 4).join(" · "),
             })
+        } else {
             setIsOpen(false)
-            setProduct(null)
-            setScannedCode("")
-            resetLot()
-        } catch (error: unknown) {
-            const msg = error instanceof Error ? error.message : "Error desconocido"
-            toast.error("ERROR", { description: msg })
-        } finally {
-            setIsLoading(false)
+            resetStaging()
         }
     }
 
     if (!isVisible) return null
+
+    const totalIn = lines.filter(l => l.type === "IN").length
+    const totalOut = lines.filter(l => l.type === "OUT").length
 
     return (
         <>
             <div className="fixed bottom-[6.5rem] right-8 z-50" data-tour="scanner-btn">
                 <Button
                     onClick={() => setIsOpen(true)}
-                    className="h-12 w-12 rounded-2xl bg-slate-900 border-2 border-white/10 shadow-[0_8px_32px_rgba(0,0,0,0.25)] hover:scale-110 active:scale-95 transition-all group"
+                    className="h-12 w-12 rounded-2xl bg-slate-900 border-2 border-white/10 shadow-[0_8px_32px_rgba(0,0,0,0.25)] hover:scale-110 active:scale-95 transition-all group relative"
                 >
                     <Barcode className="h-5 w-5 text-white group-hover:animate-pulse" />
-                    <div className="absolute top-0 right-0 h-3 w-3 bg-primary rounded-full border-2 border-white">
-                        <Zap className="h-1.5 w-1.5 text-white fill-white" />
-                    </div>
+                    {lines.length > 0 ? (
+                        <div className="absolute -top-1.5 -right-1.5 min-w-5 h-5 px-1 bg-primary rounded-full border-2 border-white flex items-center justify-center">
+                            <span className="text-[10px] font-black text-white leading-none">{lines.length}</span>
+                        </div>
+                    ) : (
+                        <div className="absolute top-0 right-0 h-3 w-3 bg-primary rounded-full border-2 border-white">
+                            <Zap className="h-1.5 w-1.5 text-white fill-white" />
+                        </div>
+                    )}
                 </Button>
             </div>
 
@@ -366,7 +460,7 @@ export function BarcodeScanner() {
                 if (!open) stopCamera()
                 setIsOpen(open)
             }}>
-                <DialogContent className="max-w-md bg-white p-0 overflow-hidden border-none shadow-premium rounded-3xl">
+                <DialogContent className="max-w-md bg-white p-0 overflow-hidden border-none shadow-premium rounded-3xl max-h-[92dvh] overflow-y-auto">
                     <DialogHeader className="p-8 pb-4 bg-slate-50 border-b border-slate-100">
                         <div className="flex items-center justify-between">
                             <div className="space-y-1">
@@ -640,24 +734,81 @@ export function BarcodeScanner() {
                                     </div>
 
                                     <div className="grid grid-cols-2 gap-4">
-                                        <Button onClick={() => handleMovement("IN")} className="h-20 bg-emerald-600 hover:bg-emerald-700 text-white rounded-[1.5rem] shadow-active transition-all group">
+                                        <Button onClick={() => addLine("IN")} className="h-20 bg-emerald-600 hover:bg-emerald-700 text-white rounded-[1.5rem] shadow-active transition-all group">
                                             <div className="flex flex-col items-center gap-1">
                                                 <ArrowDownRight className="h-6 w-6 group-hover:translate-y-1 transition-transform" />
-                                                <span className="text-[10px] font-black uppercase tracking-widest">Entrada</span>
+                                                <span className="text-[10px] font-black uppercase tracking-widest">Agregar Entrada</span>
                                             </div>
                                         </Button>
-                                        <Button onClick={() => handleMovement("OUT")} className="h-20 bg-rose-600 hover:bg-rose-700 text-white rounded-[1.5rem] shadow-active transition-all group">
+                                        <Button onClick={() => addLine("OUT")} className="h-20 bg-rose-600 hover:bg-rose-700 text-white rounded-[1.5rem] shadow-active transition-all group">
                                             <div className="flex flex-col items-center gap-1">
                                                 <ArrowUpRight className="h-6 w-6 group-hover:-translate-y-1 transition-transform" />
-                                                <span className="text-[10px] font-black uppercase tracking-widest">Salida</span>
+                                                <span className="text-[10px] font-black uppercase tracking-widest">Agregar Salida</span>
                                             </div>
                                         </Button>
                                     </div>
                                 </div>
 
-                                <Button variant="ghost" onClick={() => { setProduct(null); setScannedCode(""); resetLot() }} className="w-full text-[10px] font-black text-slate-400 uppercase tracking-widest">
-                                    Limpiar y Escanear otro
+                                <Button variant="ghost" onClick={resetStaging} className="w-full text-[10px] font-black text-slate-400 uppercase tracking-widest">
+                                    Cancelar y Escanear otro
                                 </Button>
+                            </div>
+                        )}
+
+                        {/* LISTA POR REGISTRAR (modo carrito) */}
+                        {lines.length > 0 && !isLinking && (
+                            <div className="space-y-3 border-t border-slate-100 pt-6">
+                                <div className="flex items-center justify-between">
+                                    <p className="text-[10px] font-black text-slate-500 uppercase tracking-widest flex items-center gap-1.5">
+                                        <ListChecks className="h-3.5 w-3.5" /> Por registrar
+                                    </p>
+                                    <div className="flex items-center gap-1.5">
+                                        {totalIn > 0 && <Badge className="bg-emerald-100 text-emerald-700 border-none font-black text-[8px] px-2">{totalIn} ENT</Badge>}
+                                        {totalOut > 0 && <Badge className="bg-rose-100 text-rose-700 border-none font-black text-[8px] px-2">{totalOut} SAL</Badge>}
+                                    </div>
+                                </div>
+
+                                <div className="space-y-2 max-h-[220px] overflow-y-auto pr-1 custom-scrollbar">
+                                    {lines.map((l) => (
+                                        <div key={l.key} className="flex items-center gap-2 p-3 rounded-2xl bg-slate-50 border border-slate-100">
+                                            <div className={`h-8 w-8 rounded-lg flex items-center justify-center shrink-0 ${l.type === "IN" ? "bg-emerald-600" : "bg-rose-600"}`}>
+                                                {l.type === "IN" ? <ArrowDownRight className="h-4 w-4 text-white" /> : <ArrowUpRight className="h-4 w-4 text-white" />}
+                                            </div>
+                                            <div className="min-w-0 flex-1">
+                                                <p className="text-xs font-black italic uppercase tracking-tighter text-slate-900 truncate">{l.product.name}</p>
+                                                <p className="text-[9px] font-bold text-slate-400 uppercase tracking-widest truncate">
+                                                    {l.qty} {l.product.uom} · {l.warehouseName}{l.lotLabel ? ` · lote ${l.lotLabel}` : ""}
+                                                </p>
+                                            </div>
+                                            <button
+                                                type="button"
+                                                onClick={() => removeLine(l.key)}
+                                                className="h-8 w-8 rounded-lg flex items-center justify-center text-slate-300 hover:text-rose-600 hover:bg-rose-50 transition-colors shrink-0"
+                                                title="Quitar de la lista"
+                                            >
+                                                <Trash2 className="h-4 w-4" />
+                                            </button>
+                                        </div>
+                                    ))}
+                                </div>
+
+                                <Button
+                                    onClick={commitAll}
+                                    disabled={isCommitting}
+                                    className="w-full h-14 bg-slate-900 hover:bg-slate-800 text-white rounded-2xl font-black uppercase text-[11px] tracking-widest shadow-active transition-all disabled:opacity-60"
+                                >
+                                    {isCommitting ? (
+                                        <><Loader2 className="h-4 w-4 mr-2 animate-spin" /> Registrando...</>
+                                    ) : (
+                                        <><CheckCircle2 className="h-4 w-4 mr-2" /> Registrar {lines.length} movimiento{lines.length === 1 ? "" : "s"}</>
+                                    )}
+                                </Button>
+
+                                {!product && (
+                                    <p className="text-[9px] font-bold text-slate-400 uppercase tracking-widest text-center flex items-center justify-center gap-1">
+                                        <Plus className="h-3 w-3" /> Escanea otra referencia para seguir agregando
+                                    </p>
+                                )}
                             </div>
                         )}
                     </div>
