@@ -22,6 +22,10 @@ export interface InvoiceConfig {
     pie_legal?: string | null;
     bancos?: { banco?: string; tipo?: string; numero?: string }[] | null;
     contactos?: { facturacion?: string; cartera?: string; contabilidad?: string } | null;
+    // Proveedor tecnológico de facturación electrónica (DIAN exige nombrarlo).
+    pt_nombre?: string | null;
+    pt_nit?: string | null;
+    software?: string | null;
 }
 
 export interface TenantPdfInfo {
@@ -67,6 +71,23 @@ function fmtDate(iso: string | null | undefined): string {
     const d = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(iso);
     if (isNaN(d.getTime())) return String(iso);
     return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+}
+
+// Fecha + hora (para la expedición de la factura electrónica). Usa el instante
+// real de emisión (electronic_document.sent_at) en hora de Bogotá.
+function fmtDateTime(iso: string | null | undefined): string {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return fmtDate(iso);
+    try {
+        return new Intl.DateTimeFormat('es-CO', {
+            day: '2-digit', month: '2-digit', year: 'numeric',
+            hour: '2-digit', minute: '2-digit', second: '2-digit',
+            hour12: true, timeZone: 'America/Bogota',
+        }).format(d);
+    } catch {
+        return fmtDate(iso);
+    }
 }
 
 // IVA de una línea: tax_config puede venir como array [{rate}] u objeto.
@@ -119,6 +140,7 @@ export const documentPdfService = {
         const company = tenant || { name: 'EMPRESA S.A.S', nit: '000000000', dv: '0' } as TenantPdfInfo;
         const PRIMARY: RGB = [0, 150, 230];   // #0096E6 — azul corporativo GVM
         const ACCENT = hexToRgb(company.accent_color, [16, 185, 129]);    // esmeralda
+        const GREEN: RGB = [104, 159, 56];     // verde autorización (estilo WorldOffice)
         const PRIMARY_SOFT: RGB = [
             Math.round(PRIMARY[0] + (255 - PRIMARY[0]) * 0.88),
             Math.round(PRIMARY[1] + (255 - PRIMARY[1]) * 0.88),
@@ -138,183 +160,280 @@ export const documentPdfService = {
             'DELIVERY_NOTE': 'REMISIÓN',
         };
 
+        // ---- Banderas de tipo de documento -----------------------------------
+        const party = document.party as Record<string, unknown> | undefined;
+        const isPurchaseDoc = document.doc_type === 'PURCHASE_ORDER' || document.doc_type === 'VENDOR_BILL';
+        const partyLabel = isPurchaseDoc ? 'Proveedor' : 'Cliente';
+        const isSaleInfoDoc = document.doc_type === 'QUOTATION' || document.doc_type === 'SALES_ORDER';
+        const isFiscalDoc = document.doc_type === 'INVOICE' || document.doc_type === 'CREDIT_NOTE' || document.doc_type === 'DEBIT_NOTE';
+        const ic = company.invoice_config;
+
+        const ed = document.electronic_document;
+        // Número oficial que asignó el proveedor/DIAN (viene en el response del PT).
+        let officialNumber: string | null = null;
+        if (ed?.cufe) {
+            try {
+                const raw = (ed as unknown as { dian_response?: unknown }).dian_response;
+                const r = typeof raw === 'string' ? JSON.parse(raw) : (raw as Record<string, unknown> | null);
+                const data = (r?.data ?? r) as { number?: string } | null;
+                officialNumber = data?.number ?? null;
+            } catch { /* response no parseable: el CUFE sigue siendo la referencia válida */ }
+        }
+        const isProdEnv = String(ed?.environment || '').toUpperCase() === 'PRODUCTION';
+        const prefix = resolution?.prefix ? `${resolution.prefix} ` : '';
+        const displayNumber = officialNumber || `${prefix}${document.number || ''}`.trim();
+
         let y = M;
 
         // =====================================================
-        // HEADER — logo · empresa · badge de documento
+        // HEADER
         // =====================================================
-        // Logo (imagen) o iniciales
-        const logoH = 22;
-        const logoMaxW = 44;
-        let logoDrawn = false;
-        if (company.logo_url) {
-            const logo = await loadLogo(company.logo_url);
-            if (logo) {
-                const ratio = Math.min(logoMaxW / logo.w, logoH / logo.h);
-                const w = logo.w * ratio;
-                const h = logo.h * ratio;
-                try { doc.addImage(logo.data, logo.format, M, y, w, h); logoDrawn = true; } catch { /* fallback */ }
+        if (isFiscalDoc) {
+            // --------- Encabezado estilo WorldOffice (logo · datos legales ·
+            // caja verde de autorización de numeración DIAN) -------------------
+            const authW = 60;
+            const authX = pw - M - authW;
+            const logoBoxW = 40;
+            const legalX = M + logoBoxW + 3;
+            const legalW = authX - legalX - 3;
+
+            // Datos legales de la empresa (centro)
+            type LLine = { t: string; b?: boolean; s: number };
+            const legalLines: LLine[] = [];
+            legalLines.push({ t: company.name.toUpperCase(), b: true, s: 9 });
+            legalLines.push({ t: `NIT ${company.nit} - ${company.dv}`, b: true, s: 7 });
+            for (const r of (ic?.responsabilidades || [])) legalLines.push({ t: r, s: 6 });
+            if (ic?.ica_leyenda) legalLines.push({ t: ic.ica_leyenda, s: 6 });
+            for (const s of (ic?.ica_sedes || [])) {
+                const parts = [s.dir, s.cel ? `Cel ${s.cel}` : '', s.tarifa ? `Tarifa ICA ${s.tarifa}` : ''].filter(Boolean).join('  ');
+                legalLines.push({ t: `${s.sede || ''}: ${parts}`, s: 5.6 });
             }
-        }
-        if (!logoDrawn) {
-            doc.setFontSize(20);
-            doc.setFont('helvetica', 'bold');
-            doc.setTextColor(...PRIMARY);
-            const initials = company.name.split(' ').filter(w => w.length > 1).map(w => w[0]).join('').slice(0, 4);
-            doc.text(initials, M, y + 14);
-        }
+            if (ic?.actividad_economica) legalLines.push({ t: `Actividad Económica ${ic.actividad_economica}`, s: 6 });
 
-        // Empresa (a la derecha del logo)
-        const infoX = M + logoMaxW + 6;
-        doc.setFontSize(13);
-        doc.setFont('helvetica', 'bold');
-        doc.setTextColor(...PRIMARY);
-        const nameLines = doc.splitTextToSize(company.name.toUpperCase(), 95);
-        let iy = y + 4;
-        for (const nl of nameLines.slice(0, 2)) { doc.text(nl, infoX, iy); iy += 5; }
+            // Mide alto del bloque legal (con wrapping)
+            let legalH = 2;
+            const legalRender: { line: string; s: number; b?: boolean }[] = [];
+            for (const l of legalLines) {
+                doc.setFontSize(l.s);
+                doc.setFont('helvetica', l.b ? 'bold' : 'normal');
+                const wrapped = doc.splitTextToSize(l.t, legalW) as string[];
+                for (const w of wrapped) { legalRender.push({ line: w, s: l.s, b: l.b }); legalH += l.s * 0.44; }
+            }
+            const headBoxH = Math.max(legalH + 3, 34);
 
-        doc.setFontSize(7.5);
-        doc.setFont('helvetica', 'normal');
-        doc.setTextColor(...MUTED);
-        doc.text(`NIT ${company.nit}-${company.dv}  ·  Responsable de IVA`, infoX, iy); iy += 3.8;
-        const loc = [company.address, company.city, company.department].filter(Boolean).join(', ');
-        if (loc) { doc.text(loc, infoX, iy); iy += 3.8; }
-        const contact = [company.phone ? `Tel: ${company.phone}` : '', company.email || ''].filter(Boolean).join('   ·   ');
-        if (contact) { doc.text(contact, infoX, iy); iy += 3.8; }
+            // Marco del encabezado
+            doc.setDrawColor(...LINE);
+            doc.setLineWidth(0.3);
+            doc.roundedRect(M, y, CW, headBoxH, 2, 2, 'S');
 
-        // Badge de documento (derecha)
-        const badgeW = 56;
-        const badgeH = 24;
-        const badgeX = pw - M - badgeW;
-        doc.setFillColor(...PRIMARY);
-        doc.roundedRect(badgeX, y, badgeW, badgeH, 2.5, 2.5, 'F');
-        doc.setFontSize(7);
-        doc.setFont('helvetica', 'bold');
-        doc.setTextColor(...WHITE);
-        const dl = doc.splitTextToSize(docTypeLabels[document.doc_type] || 'DOCUMENTO', badgeW - 6);
-        doc.text(dl, badgeX + badgeW / 2, y + 6, { align: 'center' });
-        doc.setFontSize(15);
-        const prefix = resolution?.prefix ? `${resolution.prefix} ` : '';
-        doc.text(`${prefix}${document.number || ''}`, badgeX + badgeW / 2, y + badgeH - 6, { align: 'center' });
+            // Logo
+            let logoDrawn = false;
+            if (company.logo_url) {
+                const logo = await loadLogo(company.logo_url);
+                if (logo) {
+                    const ratio = Math.min(logoBoxW / logo.w, (headBoxH - 6) / logo.h);
+                    const w = logo.w * ratio, h = logo.h * ratio;
+                    try { doc.addImage(logo.data, logo.format, M + 2 + (logoBoxW - w) / 2, y + (headBoxH - h) / 2, w, h); logoDrawn = true; } catch { /* fallback */ }
+                }
+            }
+            if (!logoDrawn) {
+                doc.setFontSize(20); doc.setFont('helvetica', 'bold'); doc.setTextColor(...PRIMARY);
+                const initials = company.name.split(' ').filter(w => w.length > 1).map(w => w[0]).join('').slice(0, 4);
+                doc.text(initials, M + 4, y + headBoxH / 2);
+            }
 
-        y = Math.max(iy, y + badgeH) + 3;
+            // Bloque legal
+            let ly = y + 4;
+            for (const r of legalRender) {
+                doc.setFontSize(r.s);
+                doc.setFont('helvetica', r.b ? 'bold' : 'normal');
+                doc.setTextColor(...(r.b ? PRIMARY : MUTED));
+                doc.text(r.line, legalX, ly);
+                ly += r.s * 0.44;
+            }
 
-        // Línea divisoria con acento
-        doc.setDrawColor(...PRIMARY);
-        doc.setLineWidth(0.8);
-        doc.line(M, y, M + CW, y);
-        doc.setDrawColor(...ACCENT);
-        doc.setLineWidth(0.8);
-        doc.line(M, y, M + CW * 0.28, y);
-        y += 5;
+            // Caja verde de autorización de numeración
+            const label = docTypeLabels[document.doc_type] || 'FACTURA ELECTRÓNICA';
+            doc.setFillColor(...GREEN);
+            doc.rect(authX, y, authW, 6.5, 'F');
+            doc.setFontSize(7); doc.setFont('helvetica', 'bold'); doc.setTextColor(...WHITE);
+            doc.text(`${label} No.`, authX + authW / 2, y + 4.3, { align: 'center' });
+            // Número grande
+            doc.setTextColor(...INK);
+            doc.setFontSize(14); doc.setFont('helvetica', 'bold');
+            doc.text(displayNumber || '—', authX + authW / 2, y + 14, { align: 'center' });
+            // Texto de autorización
+            doc.setFontSize(5.4); doc.setFont('helvetica', 'normal'); doc.setTextColor(...MUTED);
+            let authTxt = '';
+            if (resolution) {
+                const rp = resolution.prefix || '';
+                authTxt = `Autorización de Numeración DIAN No. ${resolution.resolution_number} que habilita desde ${rp}${resolution.start_range} hasta ${rp}${resolution.end_range}. Vence ${fmtDate(resolution.end_date)}.`;
+            }
+            if (!isProdEnv) authTxt = `AMBIENTE DE PRUEBAS (habilitación DIAN). ${authTxt}`;
+            if (authTxt) {
+                const aw = doc.splitTextToSize(authTxt, authW - 4) as string[];
+                let ay = y + 18;
+                for (const w of aw.slice(0, 7)) { doc.text(w, authX + 2, ay); ay += 2.4; }
+            }
 
-        if (resolution) {
-            doc.setFontSize(6);
-            doc.setFont('helvetica', 'normal');
-            doc.setTextColor(...MUTED);
-            doc.text(
-                `Autorización DIAN ${resolution.resolution_number} · Rango ${resolution.start_range}-${resolution.end_range} · Vence ${fmtDate(resolution.end_date)}`,
-                M, y);
-            y += 4;
+            y += headBoxH + 3;
+        } else {
+            // --------- Encabezado moderno (cotización, pedido, remisión, compra) ----
+            const logoH = 22, logoMaxW = 44;
+            let logoDrawn = false;
+            if (company.logo_url) {
+                const logo = await loadLogo(company.logo_url);
+                if (logo) {
+                    const ratio = Math.min(logoMaxW / logo.w, logoH / logo.h);
+                    const w = logo.w * ratio, h = logo.h * ratio;
+                    try { doc.addImage(logo.data, logo.format, M, y, w, h); logoDrawn = true; } catch { /* fallback */ }
+                }
+            }
+            if (!logoDrawn) {
+                doc.setFontSize(20); doc.setFont('helvetica', 'bold'); doc.setTextColor(...PRIMARY);
+                const initials = company.name.split(' ').filter(w => w.length > 1).map(w => w[0]).join('').slice(0, 4);
+                doc.text(initials, M, y + 14);
+            }
+            const infoX = M + logoMaxW + 6;
+            doc.setFontSize(13); doc.setFont('helvetica', 'bold'); doc.setTextColor(...PRIMARY);
+            const nameLines = doc.splitTextToSize(company.name.toUpperCase(), 95);
+            let iy = y + 4;
+            for (const nl of nameLines.slice(0, 2)) { doc.text(nl, infoX, iy); iy += 5; }
+            doc.setFontSize(7.5); doc.setFont('helvetica', 'normal'); doc.setTextColor(...MUTED);
+            doc.text(`NIT ${company.nit}-${company.dv}  ·  Responsable de IVA`, infoX, iy); iy += 3.8;
+            const loc0 = [company.address, company.city, company.department].filter(Boolean).join(', ');
+            if (loc0) { doc.text(loc0, infoX, iy); iy += 3.8; }
+            const contact0 = [company.phone ? `Tel: ${company.phone}` : '', company.email || ''].filter(Boolean).join('   ·   ');
+            if (contact0) { doc.text(contact0, infoX, iy); iy += 3.8; }
+
+            const badgeW = 56, badgeH = 24, badgeX = pw - M - badgeW;
+            doc.setFillColor(...PRIMARY);
+            doc.roundedRect(badgeX, y, badgeW, badgeH, 2.5, 2.5, 'F');
+            doc.setFontSize(7); doc.setFont('helvetica', 'bold'); doc.setTextColor(...WHITE);
+            const dl = doc.splitTextToSize(docTypeLabels[document.doc_type] || 'DOCUMENTO', badgeW - 6);
+            doc.text(dl, badgeX + badgeW / 2, y + 6, { align: 'center' });
+            doc.setFontSize(15);
+            doc.text(`${prefix}${document.number || ''}`, badgeX + badgeW / 2, y + badgeH - 6, { align: 'center' });
+
+            y = Math.max(iy, y + badgeH) + 3;
+            doc.setDrawColor(...PRIMARY); doc.setLineWidth(0.8);
+            doc.line(M, y, M + CW, y);
+            doc.setDrawColor(...ACCENT); doc.setLineWidth(0.8);
+            doc.line(M, y, M + CW * 0.28, y);
+            y += 5;
         }
 
         // =====================================================
-        // CLIENTE — bloque limpio con fondo sutil
+        // CLIENTE
         // =====================================================
-        const party = document.party as Record<string, unknown> | undefined;
-        // En documentos de compra el tercero es el proveedor, no el cliente.
-        const isPurchaseDoc = document.doc_type === 'PURCHASE_ORDER' || document.doc_type === 'VENDOR_BILL';
-        const partyLabel = isPurchaseDoc ? 'Proveedor' : 'Cliente';
-        // Documentos comerciales informativos (cotización/pedido): muestran el
-        // vendedor y, el pedido, la fecha de entrega aproximada. Petición del
-        // contador (no aplica a factura/NC, cuya estructura no cambia).
-        const isSaleInfoDoc = document.doc_type === 'QUOTATION' || document.doc_type === 'SALES_ORDER';
-        const isFiscalDoc = document.doc_type === 'INVOICE' || document.doc_type === 'CREDIT_NOTE' || document.doc_type === 'DEBIT_NOTE';
         const vendedor = (commercialName || '').trim();
         const showVendedor = !isPurchaseDoc && !!vendedor;
         const showEntrega = document.doc_type === 'SALES_ORDER' && !!document.expected_delivery_date;
         const dueDate = document.due_date ? fmtDate(document.due_date) : '';
         const warehouseName = ((document.warehouse as { name?: string } | undefined)?.name || '').trim();
+        const conceptText = (document.notes_public || '').trim();
 
-        const colGap = 8;
-        const colW = (CW - colGap) / 2;
-        const lx = M + 4;
-        const rx = M + colW + colGap;
-
-        // Campos por columna: [etiqueta, valor, anchoEtiqueta?]
-        const leftFields: [string, string, number?][] = [
-            [partyLabel, document.party?.legal_name || ''],
-            ['NIT / CC', document.party?.doc_number || ''],
-            ['Dirección', (party?.address as string) || ''],
-            ['Ciudad', (party?.city as string) || ''],
-        ];
-        const rightFields: [string, string, number?][] = [
-            ['Teléfono', document.party?.phone || ''],
-            [isFiscalDoc ? 'Fecha factura' : 'Fecha', fmtDate(document.issue_date), 24],
-        ];
         if (isFiscalDoc) {
-            // La factura muestra SIEMPRE estos campos (como WorldOffice); "-" si faltan.
-            rightFields.push(['Vencimiento', dueDate || fmtDate(document.issue_date), 24]);
-            rightFields.push(['Forma de pago', 'Contado', 30]);
-            rightFields.push(['Vendedor', vendedor, 22]);
-            rightFields.push(['Sucursal', warehouseName, 22]);
+            // ---- Bloque de cliente en bandas (estilo WorldOffice) ----
+            const half = CW / 2;
+            const band = (x: number, w: number, label: string) => {
+                doc.setFillColor(...PRIMARY);
+                doc.rect(x, y, w, 4, 'F');
+                doc.setFontSize(6); doc.setFont('helvetica', 'bold'); doc.setTextColor(...WHITE);
+                doc.text(label.toUpperCase(), x + 1.5, y + 2.8);
+            };
+            const val = (x: number, yy: number, v: string, size = 8) => {
+                doc.setFontSize(size); doc.setFont('helvetica', 'normal'); doc.setTextColor(...INK);
+                doc.text(v || '-', x + 1.5, yy);
+            };
+            const cell = (x: number, w: number, yy: number) => { doc.setDrawColor(...LINE); doc.setLineWidth(0.2); doc.rect(x, yy, w, 6, 'S'); };
+
+            // Fila 1: CLIENTE / NIT | POR CONCEPTO DE
+            band(M, half, `${partyLabel} / NIT`);
+            band(M + half, CW - half, 'Por concepto de');
+            let ry = y + 4;
+            doc.rect(M, ry, half, 8, 'S'); doc.rect(M + half, ry, CW - half, 8, 'S');
+            val(M, ry + 3.2, document.party?.legal_name || '', 8.5);
+            val(M, ry + 6.6, `NIT: ${document.party?.doc_number || '-'}`, 7);
+            doc.setFontSize(7.5); doc.setFont('helvetica', 'normal'); doc.setTextColor(...INK);
+            const conc = doc.splitTextToSize(conceptText || '-', CW - half - 3) as string[];
+            let cy = ry + 3.2; for (const c of conc.slice(0, 2)) { doc.text(c, M + half + 1.5, cy); cy += 3.4; }
+            y = ry + 8;
+
+            // Fila 2: DIRECCIÓN | CIUDAD | TELÉFONO | OBSERVACIÓN
+            const q = CW / 4;
+            band(M, q, 'Dirección'); band(M + q, q, 'Ciudad'); band(M + 2 * q, q, 'Teléfono'); band(M + 3 * q, CW - 3 * q, 'Observación');
+            ry = y + 4;
+            cell(M, q, ry); cell(M + q, q, ry); cell(M + 2 * q, q, ry); cell(M + 3 * q, CW - 3 * q, ry);
+            val(M, ry + 4, (party?.address as string) || '', 7.5);
+            val(M + q, ry + 4, (party?.city as string) || '', 7.5);
+            val(M + 2 * q, ry + 4, document.party?.phone || '', 7.5);
+            y = ry + 6;
+
+            // Fila 3: FECHA FACTURA | VENCIMIENTO | FORMA DE PAGO | VENDEDOR | SUCURSAL
+            const f = CW / 5;
+            band(M, f, 'Fecha factura'); band(M + f, f, 'Vencimiento'); band(M + 2 * f, f, 'Forma de pago'); band(M + 3 * f, f, 'Vendedor'); band(M + 4 * f, CW - 4 * f, 'Sucursal');
+            ry = y + 4;
+            cell(M, f, ry); cell(M + f, f, ry); cell(M + 2 * f, f, ry); cell(M + 3 * f, f, ry); cell(M + 4 * f, CW - 4 * f, ry);
+            val(M, ry + 4, fmtDate(document.issue_date), 7.5);
+            val(M + f, ry + 4, dueDate || fmtDate(document.issue_date), 7.5);
+            val(M + 2 * f, ry + 4, 'Contado', 7.5);
+            val(M + 3 * f, ry + 4, vendedor, 7);
+            val(M + 4 * f, ry + 4, warehouseName, 7);
+            y = ry + 6 + 3;
         } else {
+            // ---- Bloque de cliente moderno (no fiscal) ----
+            const isFiscalDocLocal = false;
+            const colGap = 8;
+            const colW = (CW - colGap) / 2;
+            const lx = M + 4;
+            const rx = M + colW + colGap;
+            const leftFields: [string, string, number?][] = [
+                [partyLabel, document.party?.legal_name || ''],
+                ['NIT / CC', document.party?.doc_number || ''],
+                ['Dirección', (party?.address as string) || ''],
+                ['Ciudad', (party?.city as string) || ''],
+            ];
+            const rightFields: [string, string, number?][] = [
+                ['Teléfono', document.party?.phone || ''],
+                ['Fecha', fmtDate(document.issue_date), 24],
+            ];
             rightFields.push(['Forma de pago', 'Contado', 30]);
             if (showVendedor) rightFields.push(['Vendedor', vendedor, 22]);
             if (showEntrega) rightFields.push(['Entrega aprox.', fmtDate(document.expected_delivery_date), 30]);
-        }
 
-        const rowStep = 5;
-        const firstRowY = 5.5;
-        const gridRows = Math.max(leftFields.length, rightFields.length);
-        const fieldsBottom = firstRowY + (gridRows - 1) * rowStep + 2; // relativo a y
-
-        // El concepto va a todo el ancho y envuelve (textos largos de envío/recibe),
-        // DEBAJO de todos los campos para no solaparse con las filas extra.
-        const conceptText = (document.notes_public || '').trim();
-        doc.setFontSize(8.5);
-        const conceptLines: string[] = conceptText ? (doc.splitTextToSize(conceptText, CW - 42) as string[]) : [];
-        const conceptTop = fieldsBottom + 3; // relativo a y
-        const clientH = conceptText ? (conceptTop + conceptLines.length * 3.8 + 2) : (fieldsBottom + 2);
-
-        doc.setFillColor(...SOFT);
-        doc.setDrawColor(...LINE);
-        doc.setLineWidth(0.3);
-        doc.roundedRect(M, y, CW, clientH, 2, 2, 'FD');
-
-        const field = (lab: string, val: string, x: number, yy: number, labW = 26) => {
-            doc.setFontSize(6.5);
-            doc.setFont('helvetica', 'bold');
-            doc.setTextColor(...MUTED);
-            doc.text(lab.toUpperCase(), x, yy);
+            const rowStep = 5, firstRowY = 5.5;
+            const gridRows = Math.max(leftFields.length, rightFields.length);
+            const fieldsBottom = firstRowY + (gridRows - 1) * rowStep + 2;
             doc.setFontSize(8.5);
-            doc.setFont('helvetica', 'normal');
-            doc.setTextColor(...INK);
-            doc.text(val || '-', x + labW, yy);
-        };
+            const conceptLines: string[] = conceptText ? (doc.splitTextToSize(conceptText, CW - 42) as string[]) : [];
+            const conceptTop = fieldsBottom + 3;
+            const clientH = conceptText ? (conceptTop + conceptLines.length * 3.8 + 2) : (fieldsBottom + 2);
 
-        leftFields.forEach(([lab, val, labW], i) => field(lab, val, lx, y + firstRowY + i * rowStep, labW));
-        rightFields.forEach(([lab, val, labW], i) => field(lab, val, rx, y + firstRowY + i * rowStep, labW));
-
-        // Concepto: etiqueta + texto completo a todo el ancho, en varias líneas si hace falta
-        if (conceptText) {
-            const cy = y + conceptTop;
-            doc.setFontSize(6.5); doc.setFont('helvetica', 'bold'); doc.setTextColor(...MUTED);
-            doc.text('POR CONCEPTO DE', lx, cy);
-            doc.setFontSize(8.5); doc.setFont('helvetica', 'normal'); doc.setTextColor(...INK);
-            doc.text(conceptLines, lx + 34, cy);
+            doc.setFillColor(...SOFT); doc.setDrawColor(...LINE); doc.setLineWidth(0.3);
+            doc.roundedRect(M, y, CW, clientH, 2, 2, 'FD');
+            const fieldFn = (lab: string, v: string, x: number, yy: number, labW = 26) => {
+                doc.setFontSize(6.5); doc.setFont('helvetica', 'bold'); doc.setTextColor(...MUTED);
+                doc.text(lab.toUpperCase(), x, yy);
+                doc.setFontSize(8.5); doc.setFont('helvetica', 'normal'); doc.setTextColor(...INK);
+                doc.text(v || '-', x + labW, yy);
+            };
+            leftFields.forEach(([lab, v, labW], i) => fieldFn(lab, v, lx, y + firstRowY + i * rowStep, labW));
+            rightFields.forEach(([lab, v, labW], i) => fieldFn(lab, v, rx, y + firstRowY + i * rowStep, labW));
+            if (conceptText) {
+                const cyy = y + conceptTop;
+                doc.setFontSize(6.5); doc.setFont('helvetica', 'bold'); doc.setTextColor(...MUTED);
+                doc.text('POR CONCEPTO DE', lx, cyy);
+                doc.setFontSize(8.5); doc.setFont('helvetica', 'normal'); doc.setTextColor(...INK);
+                doc.text(conceptLines, lx + 34, cyy);
+            }
+            void isFiscalDocLocal;
+            y += clientH + 3;
         }
-
-        y += clientH + 3;
 
         // =====================================================
         // TABLA DE ÍTEMS
         // =====================================================
-        // La columna "Lote" es una casilla fantasma para diligenciar a mano. El
-        // contador pidió quitarla de cotización y pedido (documentos informativos);
-        // se conserva en factura, nota crédito, remisión, etc. (no se cambia su
-        // estructura). Las columnas se arman como lista para poder omitir una sin
-        // reindexar los estilos a mano.
         const hideLote = isSaleInfoDoc;
         type RowCtx = { i: number; line: DocumentLine; sku: string; qty: number; price: number; iva: number; ivaAmt: number; total: number };
         const cols: { title: string; style: Partial<Styles>; render: (ctx: RowCtx) => string }[] = [
@@ -381,9 +500,7 @@ export const documentPdfService = {
         y = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY || y + 30;
 
         if (document.status === 'VOIDED') {
-            doc.setFontSize(13);
-            doc.setFont('helvetica', 'bold');
-            doc.setTextColor(...MUTED);
+            doc.setFontSize(13); doc.setFont('helvetica', 'bold'); doc.setTextColor(...MUTED);
             doc.text('•  ANULADA  •', pw / 2, y + 6, { align: 'center' });
             y += 10;
         }
@@ -401,25 +518,14 @@ export const documentPdfService = {
         const totalsX = pw - M - totalsW;
         const leftBoxW = totalsX - M - 6;
 
-        // Izquierda: valor en letras
-        doc.setFillColor(...SOFT);
-        doc.setDrawColor(...LINE);
-        doc.setLineWidth(0.3);
+        doc.setFillColor(...SOFT); doc.setDrawColor(...LINE); doc.setLineWidth(0.3);
         doc.roundedRect(M, y, leftBoxW, 24, 2, 2, 'FD');
-        doc.setFontSize(6.5);
-        doc.setFont('helvetica', 'bold');
-        doc.setTextColor(...MUTED);
+        doc.setFontSize(6.5); doc.setFont('helvetica', 'bold'); doc.setTextColor(...MUTED);
         doc.text('SON', M + 4, y + 6);
         doc.text(`TOTAL ÍTEMS: ${document.lines?.length || 0}`, M + 4, y + 21);
-        doc.setFontSize(8.5);
-        doc.setFont('helvetica', 'bold');
-        doc.setTextColor(...INK);
+        doc.setFontSize(8.5); doc.setFont('helvetica', 'bold'); doc.setTextColor(...INK);
         doc.text(doc.splitTextToSize(numberToWords(total), leftBoxW - 8), M + 4, y + 11);
 
-        // Derecha: desglose. La FACTURA replica la estructura de WorldOffice
-        // (petición del contador): Subtotal · Descuento · IVA · TOTAL DE LA
-        // OPERACIÓN · Retefuente · ReteIVA · ReteICA · TOTAL MENOS RETENCIONES.
-        // Los demás documentos conservan "TOTAL A PAGAR".
         const isFiscalInvoice = document.doc_type === 'INVOICE';
         const wh = withholdings;
         type TRow = { l: string; v: string };
@@ -467,10 +573,8 @@ export const documentPdfService = {
         y = Math.max(y + 24, ty) + 6;
 
         // =====================================================
-        // RETENCIÓN INFORMATIVA (la practica el cliente al pago)
+        // RETENCIÓN INFORMATIVA (cotización / pedido / nota débito)
         // =====================================================
-        // En la FACTURA la retención ya va en el bloque de totales (estilo WO); el
-        // recuadro informativo queda para cotización, pedido y nota débito.
         if (withholdings && withholdings.total > 0 && ['QUOTATION', 'SALES_ORDER', 'DEBIT_NOTE'].includes(document.doc_type)) {
             const w = withholdings;
             const parts: string[] = [];
@@ -479,23 +583,15 @@ export const documentPdfService = {
             if (w.reteiva > 0) parts.push(`ReteIVA: $ ${fmtInt(w.reteiva)}`);
             const neto = total - w.total;
             const boxH = 15;
-            doc.setFillColor(...SOFT);
-            doc.setDrawColor(...PRIMARY);
-            doc.setLineWidth(0.3);
+            doc.setFillColor(...SOFT); doc.setDrawColor(...PRIMARY); doc.setLineWidth(0.3);
             doc.roundedRect(M, y, CW, boxH, 2, 2, 'FD');
-            doc.setFontSize(6.5);
-            doc.setFont('helvetica', 'bold');
-            doc.setTextColor(...MUTED);
+            doc.setFontSize(6.5); doc.setFont('helvetica', 'bold'); doc.setTextColor(...MUTED);
             doc.text('RETENCIONES INFORMATIVAS', M + 4, y + 4.5);
-            doc.setFont('helvetica', 'normal');
-            doc.setFontSize(6);
+            doc.setFont('helvetica', 'normal'); doc.setFontSize(6);
             doc.text('Las practica el cliente al momento del pago. Valor informativo; se aplica con la facturación.', M + 46, y + 4.5);
-            doc.setFontSize(8);
-            doc.setFont('helvetica', 'normal');
-            doc.setTextColor(...INK);
+            doc.setFontSize(8); doc.setFont('helvetica', 'normal'); doc.setTextColor(...INK);
             doc.text(parts.join('      ·      '), M + 4, y + 9.4);
-            doc.setFont('helvetica', 'bold');
-            doc.setTextColor(...PRIMARY);
+            doc.setFont('helvetica', 'bold'); doc.setTextColor(...PRIMARY);
             doc.text(`Total retención: $ ${fmtInt(w.total)}`, M + 4, y + 13);
             doc.text(`Neto estimado a recibir: $ ${fmtInt(neto)}`, M + 60, y + 13);
             y += boxH + 5;
@@ -509,186 +605,142 @@ export const documentPdfService = {
             doc.setFontSize(8);
             const fnLines = doc.splitTextToSize(finalNotes, CW - 8) as string[];
             const boxH = 8 + fnLines.length * 3.8;
-            doc.setFillColor(...SOFT);
-            doc.setDrawColor(...LINE);
-            doc.setLineWidth(0.3);
+            doc.setFillColor(...SOFT); doc.setDrawColor(...LINE); doc.setLineWidth(0.3);
             doc.roundedRect(M, y, CW, boxH, 2, 2, 'FD');
-            doc.setFontSize(6.5);
-            doc.setFont('helvetica', 'bold');
-            doc.setTextColor(...MUTED);
+            doc.setFontSize(6.5); doc.setFont('helvetica', 'bold'); doc.setTextColor(...MUTED);
             doc.text('OBSERVACIONES FINALES', M + 4, y + 4.5);
-            doc.setFontSize(8);
-            doc.setFont('helvetica', 'normal');
-            doc.setTextColor(...INK);
+            doc.setFontSize(8); doc.setFont('helvetica', 'normal'); doc.setTextColor(...INK);
             let fy = y + 8.5;
             for (const fl of fnLines) { doc.text(fl, M + 4, fy); fy += 3.8; }
             y += boxH + 5;
         }
 
         // =====================================================
-        // 🔐 BLOQUE DE VALIDACIÓN DIAN (QR + CUFE legible)
-        // Representación gráfica de la factura electrónica. Solo aparece si el
-        // documento ya fue emitido (tiene CUFE). Va aquí, junto a los totales, para
-        // que quepa en la primera página en una factura normal.
+        // PIE FISCAL (estilo WorldOffice): letra de cambio · bancos ·
+        // representación gráfica (QR) + contacto/correos · CUFE · proveedor PT
         // =====================================================
-        const ed = document.electronic_document;
-        if (ed?.cufe) {
-            // Número oficial que asignó el proveedor/DIAN (viene en el response del PT).
-            // `dian_response` no está en el tipo Zod (el usado por los formularios),
-            // pero sí llega del select `electronic_documents(*)`: se lee con un cast local.
-            let officialNumber: string | null = null;
-            try {
-                const raw = (ed as unknown as { dian_response?: unknown }).dian_response;
-                const r = typeof raw === 'string' ? JSON.parse(raw) : (raw as Record<string, unknown> | null);
-                const data = (r?.data ?? r) as { number?: string } | null;
-                officialNumber = data?.number ?? null;
-            } catch { /* response no parseable: el CUFE sigue siendo la referencia válida */ }
+        if (isFiscalDoc) {
+            const pageH = doc.internal.pageSize.height;
+            // Alto estimado del pie para decidir salto de página
+            const bancos = ic?.bancos || [];
+            const needed = 10 + Math.ceil(bancos.length / 2) * 3 + 26 + 8;
+            if (y + needed > pageH - M) { doc.addPage(); y = M; }
 
-            const isProd = String(ed.environment || '').toUpperCase() === 'PRODUCTION';
-            const dianHost = isProd ? 'catalogo-vpfe.dian.gov.co' : 'catalogo-vpfe-hab.dian.gov.co';
+            // Nota legal (letra de cambio)
+            const pieLegal = ic?.pie_legal || 'La presente factura de venta electrónica se asemeja en todos sus efectos legales a una letra de cambio (Art. 774 C.Co, Ley 1231 de 2008).';
+            doc.setFontSize(6.5); doc.setFont('helvetica', 'normal'); doc.setTextColor(...MUTED);
+            for (const w of (doc.splitTextToSize(pieLegal, CW - 8) as string[])) { doc.text(w, pw / 2, y, { align: 'center' }); y += 3; }
+            y += 1.5;
 
-            const dBoxH = 22;
-            if (y + dBoxH + 6 > doc.internal.pageSize.height - M) { doc.addPage(); y = M; }
-            const boxY = y;
-
-            doc.setFillColor(...SOFT);
-            doc.setDrawColor(...LINE);
-            doc.setLineWidth(0.3);
-            doc.roundedRect(M, boxY, CW, dBoxH, 2, 2, 'FD');
-
-            // Código QR de verificación ante la DIAN.
-            if (ed.qr_data) {
-                try {
-                    const qrUrl = await QRCode.toDataURL(ed.qr_data, { margin: 0, width: 220, errorCorrectionLevel: 'M' });
-                    doc.addImage(qrUrl, 'PNG', M + 3, boxY + 3, 16, 16);
-                } catch { /* si el QR falla, el bloque sigue mostrando el CUFE */ }
-            }
-
-            const tx = M + 23;
-            doc.setFontSize(7.5);
-            doc.setFont('helvetica', 'bold');
-            doc.setTextColor(...PRIMARY);
-            doc.text(
-                isProd ? 'FACTURA ELECTRÓNICA VALIDADA POR LA DIAN'
-                       : 'FACTURA ELECTRÓNICA · VALIDADA DIAN (AMBIENTE DE PRUEBAS)',
-                tx, boxY + 5,
-            );
-
-            let dty = boxY + 9.5;
-            if (officialNumber) {
-                doc.setFontSize(6.5);
-                doc.setFont('helvetica', 'bold');
-                doc.setTextColor(...MUTED);
-                doc.text(`No. autorizado DIAN: ${officialNumber}`, tx, dty);
-                dty += 4;
-            }
-
-            doc.setFontSize(6);
-            doc.setFont('helvetica', 'bold');
-            doc.setTextColor(...MUTED);
-            doc.text('CUFE:', tx, dty);
-            doc.setFont('helvetica', 'normal');
-            doc.setFontSize(6.5);
-            doc.setTextColor(...INK);
-            const cufeLines = doc.splitTextToSize(ed.cufe, CW - 42) as string[];
-            doc.text(cufeLines, tx + 10, dty);
-
-            doc.setFontSize(5.5);
-            doc.setFont('helvetica', 'normal');
-            doc.setTextColor(...MUTED);
-            doc.text(`Verifique esta factura escaneando el QR en ${dianHost}`, tx, boxY + dBoxH - 2);
-
-            y = boxY + dBoxH + 3;
-        }
-
-        // =====================================================
-        // DISCLAIMER (cotizaciones) + NOTA LEGAL
-        // =====================================================
-        if (document.doc_type === 'QUOTATION') {
-            doc.setFillColor(...PRIMARY_SOFT);
-            doc.setDrawColor(...ACCENT);
-            doc.setLineWidth(0.4);
-            doc.roundedRect(M, y, CW, 9, 2, 2, 'FD');
-            doc.setFontSize(8.5);
-            doc.setFont('helvetica', 'bold');
-            doc.setTextColor(...PRIMARY);
-            doc.text('Esta cotización tiene una validez de 8 días calendario a partir de la fecha de emisión.', pw / 2, y + 5.6, { align: 'center' });
-            y += 13;
-        }
-
-        // =====================================================
-        // BLOQUE LEGAL (factura / notas) — leyendas configurables por tenant
-        // (tenants.invoice_config). Lo electrónico (CUFE/QR/resolución DIAN) lo
-        // agrega el proveedor de facturación electrónica, no este PDF base.
-        // =====================================================
-        const ic = company.invoice_config;
-        const isLegalDoc = ['INVOICE', 'CREDIT_NOTE', 'DEBIT_NOTE'].includes(document.doc_type);
-        const legal: string[] = [];
-        if (ic && isLegalDoc) {
-            if (Array.isArray(ic.responsabilidades) && ic.responsabilidades.length) legal.push(ic.responsabilidades.join('   ·   '));
-            if (ic.actividad_economica) legal.push(`Actividad Económica ${ic.actividad_economica}`);
-            if (ic.ica_leyenda && Array.isArray(ic.ica_sedes) && ic.ica_sedes.length) {
-                legal.push(ic.ica_leyenda);
-                for (const s of ic.ica_sedes) {
-                    legal.push(`${s.sede || ''}: ${[s.dir, s.cel ? `Cel ${s.cel}` : '', s.tarifa ? `Tarifa ICA ${s.tarifa}` : ''].filter(Boolean).join(' · ')}`);
+            // Cuentas bancarias
+            if (bancos.length) {
+                doc.setFontSize(6.5); doc.setFont('helvetica', 'bold'); doc.setTextColor(...INK);
+                doc.text(`Favor consignar a nombre de ${company.name}:`, pw / 2, y, { align: 'center' });
+                y += 3.2;
+                doc.setFont('helvetica', 'normal'); doc.setTextColor(...MUTED);
+                const bLines = bancos.map(b => `${b.banco || ''} ${b.tipo || ''} N° ${b.numero || ''}`.trim());
+                // dos por renglón
+                for (let i = 0; i < bLines.length; i += 2) {
+                    const row = bLines.slice(i, i + 2).join('       ·       ');
+                    doc.text(row, pw / 2, y, { align: 'center' }); y += 3;
                 }
             }
-            if (Array.isArray(ic.bancos) && ic.bancos.length) {
-                legal.push('Consignar a: ' + ic.bancos.map(b => `${b.banco || ''} ${b.tipo || ''} ${b.numero || ''}`.trim()).join('   ·   '));
+            y += 2;
+
+            // Banda inferior: QR + representación gráfica | contacto + correos
+            const bandH = 26;
+            if (y + bandH > pageH - M) { doc.addPage(); y = M; }
+            const bandY = y;
+            const colL = CW * 0.52;
+            doc.setDrawColor(...LINE); doc.setLineWidth(0.3);
+            doc.roundedRect(M, bandY, CW, bandH, 2, 2, 'S');
+            doc.setDrawColor(...LINE); doc.line(M + colL, bandY, M + colL, bandY + bandH);
+
+            // QR (si está emitida)
+            let qrW = 0;
+            if (ed?.qr_data) {
+                try {
+                    const qrUrl = await QRCode.toDataURL(ed.qr_data, { margin: 0, width: 240, errorCorrectionLevel: 'M' });
+                    doc.addImage(qrUrl, 'PNG', M + 2, bandY + 2, 22, 22);
+                    qrW = 24;
+                } catch { /* sigue sin QR */ }
             }
-            if (ic.contactos) {
-                const c = ic.contactos;
-                legal.push([c.facturacion ? `Facturación: ${c.facturacion}` : '', c.cartera ? `Cartera: ${c.cartera}` : '', c.contabilidad ? `Contabilidad: ${c.contabilidad}` : ''].filter(Boolean).join('   ·   '));
+            const repX = M + 2 + qrW + 1;
+            doc.setFontSize(6.5); doc.setFont('helvetica', 'bold'); doc.setTextColor(...PRIMARY);
+            doc.text('Representación Gráfica de la Factura Electrónica', repX, bandY + 5, { maxWidth: colL - qrW - 6 });
+            doc.setFontSize(5.8); doc.setFont('helvetica', 'normal'); doc.setTextColor(...MUTED);
+            let rpy = bandY + 9.5;
+            const genTxt = ed?.sent_at ? fmtDateTime(ed.sent_at) : fmtDate(document.issue_date);
+            doc.text(`Fecha y hora de generación: ${genTxt}`, repX, rpy); rpy += 3;
+            doc.text('Medios de pago: Acuerdo mutuo', repX, rpy); rpy += 3;
+            if (!isProdEnv) { doc.setTextColor(...GREEN); doc.setFont('helvetica', 'bold'); doc.text('AMBIENTE DE PRUEBAS (habilitación DIAN)', repX, rpy); }
+
+            // Contacto + correos (derecha)
+            const cx = M + colL + 2;
+            const loc = [company.address, company.city].filter(Boolean).join(' - ');
+            doc.setFontSize(6.5); doc.setFont('helvetica', 'bold'); doc.setTextColor(...INK);
+            doc.text(`${loc}`, cx, bandY + 5, { maxWidth: CW - colL - 4 });
+            doc.setFont('helvetica', 'normal'); doc.setTextColor(...MUTED);
+            if (company.phone) doc.text(`Teléfono ${company.phone}`, cx, bandY + 8.5);
+            const ct = ic?.contactos;
+            if (ct) {
+                doc.setFont('helvetica', 'bold'); doc.setTextColor(...PRIMARY);
+                doc.text('CORREOS ELECTRÓNICOS', cx, bandY + 12.5);
+                doc.setFont('helvetica', 'normal'); doc.setTextColor(...MUTED);
+                let ey = bandY + 15.5;
+                if (ct.facturacion) { doc.text(`Facturación: ${ct.facturacion}`, cx, ey); ey += 3; }
+                if (ct.cartera) { doc.text(`Cartera: ${ct.cartera}`, cx, ey); ey += 3; }
+                if (ct.contabilidad) { doc.text(`Contabilidad: ${ct.contabilidad}`, cx, ey); ey += 3; }
             }
+            y = bandY + bandH + 3;
+
+            // CUFE + expedición
+            if (ed?.cufe) {
+                if (y + 10 > pageH - M) { doc.addPage(); y = M; }
+                doc.setFontSize(6); doc.setFont('helvetica', 'bold'); doc.setTextColor(...MUTED);
+                doc.text('CUFE:', M, y);
+                doc.setFont('helvetica', 'normal'); doc.setTextColor(...INK);
+                const cufeLines = doc.splitTextToSize(ed.cufe, CW - 14) as string[];
+                doc.text(cufeLines, M + 9, y);
+                y += Math.max(cufeLines.length * 2.6, 3) + 0.5;
+                const dianHost = isProdEnv ? 'catalogo-vpfe.dian.gov.co' : 'catalogo-vpfe-hab.dian.gov.co';
+                doc.setFontSize(5.4); doc.setTextColor(...MUTED);
+                doc.text(`Expedición: ${ed?.sent_at ? fmtDateTime(ed.sent_at) : fmtDate(document.issue_date)}   ·   Verifique en ${dianHost}`, M, y);
+                y += 3.5;
+            }
+
+            // Proveedor tecnológico
+            doc.setDrawColor(...LINE); doc.setLineWidth(0.3); doc.line(M, y, M + CW, y); y += 3;
+            const ptNombre = ic?.pt_nombre || 'Factus';
+            const ptNit = ic?.pt_nit ? ` NIT ${ic.pt_nit}` : '';
+            const sw = ic?.software || 'Factus';
+            doc.setFontSize(5.6); doc.setFont('helvetica', 'normal'); doc.setTextColor(...MUTED);
+            doc.text(`Fabricante y Proveedor Tecnológico: ${ptNombre}${ptNit}   ·   Software: ${sw}`, pw / 2, y, { align: 'center' });
+            y += 3;
+        } else {
+            // ---- Pie no fiscal (cotización/pedido/remisión) ----
+            if (document.doc_type === 'QUOTATION') {
+                doc.setFillColor(...PRIMARY_SOFT); doc.setDrawColor(...ACCENT); doc.setLineWidth(0.4);
+                doc.roundedRect(M, y, CW, 9, 2, 2, 'FD');
+                doc.setFontSize(8.5); doc.setFont('helvetica', 'bold'); doc.setTextColor(...PRIMARY);
+                doc.text('Esta cotización tiene una validez de 8 días calendario a partir de la fecha de emisión.', pw / 2, y + 5.6, { align: 'center' });
+                y += 13;
+            }
+            const pageH = doc.internal.pageSize.height;
+            const pie = ic?.pie_legal || 'Documento informativo. No es una factura de venta.';
+            const pieWrapped = doc.splitTextToSize(pie, CW - 10) as string[];
+            if (y + pieWrapped.length * 3 + 14 > pageH - M) { doc.addPage(); y = M; }
+            doc.setFontSize(6.5); doc.setFont('helvetica', 'normal'); doc.setTextColor(...MUTED);
+            for (const w of pieWrapped) { doc.text(w, pw / 2, y, { align: 'center' }); y += 3; }
+            y += 2;
+            doc.setDrawColor(...LINE); doc.setLineWidth(0.3); doc.line(M, y, M + CW, y); y += 4;
+            doc.setFontSize(7); doc.setFont('helvetica', 'bold'); doc.setTextColor(...PRIMARY);
+            doc.text(company.name, M, y);
+            doc.setFont('helvetica', 'normal'); doc.setTextColor(...MUTED);
+            const loc = [company.address, company.city, company.department].filter(Boolean).join(', ');
+            const foot = [loc, company.phone ? `Tel: ${company.phone}` : '', company.email || ''].filter(Boolean).join('   ·   ');
+            doc.text(foot, M, y + 4);
         }
-
-        doc.setFontSize(6);
-        const legalWrapped: string[] = [];
-        for (const l of legal) for (const w of (doc.splitTextToSize(l, CW - 8) as string[])) legalWrapped.push(w);
-
-        const pieLegal = ic?.pie_legal || 'La presente se asemeja en todos sus efectos legales a una letra de cambio (Art. 774 C.Co, Ley 1231/2008).';
-        const pieWrapped = doc.splitTextToSize(pieLegal, CW - 10) as string[];
-
-        // Salto de página si el bloque legal + el pie + el pie de contacto no caben.
-        // El cupo reservado (cushion) es el alto real del pie de contacto (~12 mm),
-        // no un margen grande: así la factura no salta de página innecesariamente.
-        const pageH = doc.internal.pageSize.height;
-        const needed = legalWrapped.length * 2.7 + pieWrapped.length * 3 + 14;
-        if (y + needed > pageH - M) { doc.addPage(); y = M; }
-
-        if (legalWrapped.length) {
-            const boxH = 3.5 + legalWrapped.length * 2.7;
-            doc.setFillColor(...SOFT);
-            doc.setDrawColor(...LINE);
-            doc.setLineWidth(0.3);
-            doc.roundedRect(M, y, CW, boxH, 2, 2, 'FD');
-            doc.setFontSize(5.8);
-            doc.setFont('helvetica', 'normal');
-            doc.setTextColor(...MUTED);
-            let ly = y + 3.2;
-            for (const w of legalWrapped) { doc.text(w, M + 3, ly); ly += 2.7; }
-            y += boxH + 2.5;
-        }
-
-        doc.setFontSize(6.5);
-        doc.setFont('helvetica', 'normal');
-        doc.setTextColor(...MUTED);
-        for (const w of pieWrapped) { doc.text(w, pw / 2, y, { align: 'center' }); y += 3; }
-        y += 2;
-
-        // Footer contacto
-        doc.setDrawColor(...LINE);
-        doc.setLineWidth(0.3);
-        doc.line(M, y, M + CW, y);
-        y += 4;
-        doc.setFontSize(7);
-        doc.setFont('helvetica', 'bold');
-        doc.setTextColor(...PRIMARY);
-        doc.text(company.name, M, y);
-        doc.setFont('helvetica', 'normal');
-        doc.setTextColor(...MUTED);
-        const foot = [loc, company.phone ? `Tel: ${company.phone}` : '', company.email || ''].filter(Boolean).join('   ·   ');
-        doc.text(foot, M, y + 4);
 
         const docNum = document.number || 'SIN-NUMERO';
         doc.save(`${document.doc_type}_${docNum}.pdf`);
