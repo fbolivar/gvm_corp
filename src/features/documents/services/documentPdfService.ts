@@ -242,13 +242,14 @@ export const documentPdfService = {
                 doc.text(initials, M + 4, y + headBoxH / 2);
             }
 
-            // Bloque legal
+            // Bloque legal (centrado en su columna, estilo WorldOffice)
+            const legalCenterX = legalX + legalW / 2;
             let ly = y + 4;
             for (const r of legalRender) {
                 doc.setFontSize(r.s);
                 doc.setFont('helvetica', r.b ? 'bold' : 'normal');
                 doc.setTextColor(...(r.b ? PRIMARY : MUTED));
-                doc.text(r.line, legalX, ly);
+                doc.text(r.line, legalCenterX, ly, { align: 'center' });
                 ly += r.s * 0.44;
             }
 
