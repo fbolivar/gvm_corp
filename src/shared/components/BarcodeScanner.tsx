@@ -52,6 +52,7 @@ interface ScanLine {
     product: ScannerProduct
     type: "IN" | "OUT"
     qty: number
+    cost?: number
     warehouseId: string
     warehouseName: string
     lotMode: LotMode
@@ -76,6 +77,8 @@ export function BarcodeScanner() {
     const [product, setProduct] = useState<ScannerProduct | null>(null)
     const [isLoading, setIsLoading] = useState(false)
     const [qty, setQty] = useState("1")
+    // Costo unitario de la entrada (opcional). Quien sube la mercancía sube el costo.
+    const [cost, setCost] = useState("")
 
     // Lote + vencimiento. El movimiento es la ÚNICA fuente de la cantidad; el
     // lote solo se etiqueta en el movimiento.
@@ -94,7 +97,7 @@ export function BarcodeScanner() {
     }
 
     const resetStaging = () => {
-        setProduct(null); setScannedCode(""); resetLot(); setQty("1")
+        setProduct(null); setScannedCode(""); resetLot(); setQty("1"); setCost("")
     }
 
     const [isLinking, setIsLinking] = useState(false)
@@ -288,6 +291,7 @@ export function BarcodeScanner() {
             if (data) {
                 setProduct(data)
                 setQty("1")
+                setCost("")
                 toast.success("PRODUCTO IDENTIFICADO")
             } else {
                 setProduct(null)
@@ -366,12 +370,17 @@ export function BarcodeScanner() {
             lotPayload = { newLotNumber: newLotNumber.trim(), newLotExp }
         }
 
+        // El costo solo aplica a una ENTRADA.
+        const nCost = type === "IN" ? Number(cost) : NaN
+        const lineCost = Number.isFinite(nCost) && nCost > 0 ? nCost : undefined
+
         const whName = warehouses.find(w => w.id === warehouseId)?.name ?? ""
         const line: ScanLine = {
             key: (crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`),
             product,
             type,
             qty: nQty,
+            cost: lineCost,
             warehouseId,
             warehouseName: whName,
             lotMode,
@@ -380,7 +389,7 @@ export function BarcodeScanner() {
         }
         setLines(prev => [...prev, line])
         toast.success(type === "IN" ? "ENTRADA AGREGADA A LA LISTA" : "SALIDA AGREGADA A LA LISTA", {
-            description: `${product.name} · ${nQty} ${product.uom}${lotLabel ? ` · lote ${lotLabel}` : ""}`,
+            description: `${product.name} · ${nQty} ${product.uom}${lineCost ? ` · costo $${lineCost.toLocaleString("es-CO")}` : ""}${lotLabel ? ` · lote ${lotLabel}` : ""}`,
         })
         resetStaging()
     }
@@ -407,6 +416,7 @@ export function BarcodeScanner() {
                     warehouseId: line.warehouseId,
                     type: line.type,
                     qty: line.qty,
+                    ...(line.type === "IN" && line.cost ? { cost: line.cost } : {}),
                     ...lotArgs,
                 })
                 if (res.error) { failed.push(line); errors.push(`${line.product.sku}: ${res.error}`) }
@@ -733,6 +743,25 @@ export function BarcodeScanner() {
                                         />
                                     </div>
 
+                                    {/* Costo unitario — solo aplica a ENTRADAS. Quien sube la mercancía
+                                        sube el costo; actualiza la ficha del producto y la valorización. */}
+                                    <div className="flex flex-col gap-2">
+                                        <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest ml-1">
+                                            Costo unitario <span className="text-slate-300">(entrada · opcional)</span>
+                                        </label>
+                                        <div className="relative">
+                                            <span className="absolute left-4 top-1/2 -translate-y-1/2 text-lg font-black text-slate-300">$</span>
+                                            <Input
+                                                type="number"
+                                                inputMode="decimal"
+                                                value={cost}
+                                                onChange={(e) => setCost(e.target.value)}
+                                                placeholder="0"
+                                                className="h-12 pl-8 text-lg font-black text-right bg-slate-50/50 border-none rounded-2xl focus:ring-primary shadow-inner tabular-nums"
+                                            />
+                                        </div>
+                                    </div>
+
                                     <div className="grid grid-cols-2 gap-4">
                                         <Button onClick={() => addLine("IN")} className="h-20 bg-emerald-600 hover:bg-emerald-700 text-white rounded-[1.5rem] shadow-active transition-all group">
                                             <div className="flex flex-col items-center gap-1">
@@ -777,7 +806,7 @@ export function BarcodeScanner() {
                                             <div className="min-w-0 flex-1">
                                                 <p className="text-xs font-black italic uppercase tracking-tighter text-slate-900 truncate">{l.product.name}</p>
                                                 <p className="text-[9px] font-bold text-slate-400 uppercase tracking-widest truncate">
-                                                    {l.qty} {l.product.uom} · {l.warehouseName}{l.lotLabel ? ` · lote ${l.lotLabel}` : ""}
+                                                    {l.qty} {l.product.uom} · {l.warehouseName}{l.cost ? ` · costo $${l.cost.toLocaleString("es-CO")}` : ""}{l.lotLabel ? ` · lote ${l.lotLabel}` : ""}
                                                 </p>
                                             </div>
                                             <button
