@@ -2,7 +2,7 @@ import { createClient } from '@/lib/supabase/server';
 import { productService } from '@/features/products/services/productService';
 import { ProductList } from '@/features/products/components/ProductList';
 import { ProductFilters, ProductTypeEnum, ProductStatusEnum } from '@/features/products/types';
-import { TrendingUp, AlertTriangle, Layers, Zap, Package, Plus, ScanBarcode, DollarSign } from 'lucide-react';
+import { TrendingUp, AlertTriangle, Layers, Zap, Package, Plus, ScanBarcode, DollarSign, Coins } from 'lucide-react';
 import { Card, CardContent } from "@/shared/components/ui/card";
 import { Badge } from "@/shared/components/ui/badge";
 import { Button } from "@/shared/components/ui/button";
@@ -102,6 +102,12 @@ export default async function ProductsPage({ searchParams }: PageProps) {
                             <Link href="/products/import-prices">
                                 <DollarSign className="h-3.5 w-3.5" />
                                 Cargar precios
+                            </Link>
+                        </Button>
+                        <Button asChild variant="outline" size="sm" className="h-9 px-4 rounded-xl text-xs gap-2 border-slate-200 text-slate-600 hover:bg-slate-50">
+                            <Link href="/products/import-costs">
+                                <Coins className="h-3.5 w-3.5" />
+                                Cargar costos
                             </Link>
                         </Button>
                         <Button asChild variant="outline" size="sm" className="h-9 px-4 rounded-xl text-xs gap-2 border-slate-200 text-slate-600 hover:bg-slate-50">
