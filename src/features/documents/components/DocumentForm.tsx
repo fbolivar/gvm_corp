@@ -937,6 +937,18 @@ export function DocumentForm({ parties, products, warehouses = [], initialData, 
                                                     );
                                                 })()}
                                             </div>
+
+                                            {/* Nota por producto — se imprime bajo el ítem en la factura
+                                                (estilo WorldOffice: orden de compra, granja, etc.). Petición
+                                                del contador. Opcional; una línea por salto de línea. */}
+                                            <div className="space-y-1">
+                                                <textarea
+                                                    {...form.register(`lines.${index}.notes`)}
+                                                    rows={1}
+                                                    placeholder="Nota para este producto (opcional) — se imprime bajo el ítem en la factura"
+                                                    className="w-full min-h-[36px] bg-white border border-slate-200 rounded-lg px-3 py-2 text-xs text-slate-600 placeholder:text-slate-400 hover:border-slate-300 focus:ring-2 focus:ring-primary/20 transition resize-y"
+                                                />
+                                            </div>
                                         </div>
                                     );
                                 })}
