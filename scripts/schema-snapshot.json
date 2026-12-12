@@ -584,6 +584,7 @@
     "id",
     "line_total",
     "lot_id",
+    "notes",
     "product_id",
     "qty",
     "tax_config",

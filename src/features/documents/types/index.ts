@@ -16,6 +16,7 @@ export const documentLineSchema = z.object({
     warehouse_id: z.string().uuid().optional().nullable(),
     lot_id: z.string().uuid().optional().nullable(),
     description: z.string().optional().default(''),
+    notes: z.string().optional().nullable(),
     qty: z.coerce.number().min(0).default(1),
     unit_price: z.coerce.number().min(0).default(0),
     line_total: z.coerce.number().min(0).default(0),

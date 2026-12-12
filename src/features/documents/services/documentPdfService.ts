@@ -200,7 +200,14 @@ export const documentPdfService = {
             // Datos legales de la empresa (centro)
             type LLine = { t: string; b?: boolean; s: number };
             const legalLines: LLine[] = [];
-            legalLines.push({ t: company.name.toUpperCase(), b: true, s: 9 });
+            // Nombre de la empresa en UN SOLO renglón: se reduce el tamaño hasta
+            // que quepa en el ancho del bloque (petición del contador).
+            const nameU = company.name.toUpperCase();
+            doc.setFont('helvetica', 'bold');
+            let nameSize = 9;
+            doc.setFontSize(nameSize);
+            while (nameSize > 6 && doc.getTextWidth(nameU) > legalW - 1) { nameSize -= 0.25; doc.setFontSize(nameSize); }
+            legalLines.push({ t: nameU, b: true, s: nameSize });
             legalLines.push({ t: `NIT ${company.nit} - ${company.dv}`, b: true, s: 7 });
             for (const r of (ic?.responsabilidades || [])) legalLines.push({ t: r, s: 6 });
             if (ic?.ica_leyenda) legalLines.push({ t: ic.ica_leyenda, s: 6 });
@@ -437,22 +444,59 @@ export const documentPdfService = {
         // =====================================================
         const hideLote = isSaleInfoDoc;
         type RowCtx = { i: number; line: DocumentLine; sku: string; qty: number; price: number; iva: number; ivaAmt: number; total: number };
+        // Ancho de texto disponible en la columna "Descripción" (se asigna más abajo,
+        // una vez conocidas las columnas de ancho fijo). El render lo lee por clausura
+        // para forzar el TÍTULO del producto a UN SOLO renglón (petición del contador):
+        // si no cabe, se recorta con "…"; la nota de la línea va aparte, en renglones
+        // propios debajo, estilo WorldOffice.
+        let descTextW = 60;
+        // Recorta un texto para que quepa en un ancho dado (en mm) a la fuente actual.
+        const fitOneLine = (txt: string): string => {
+            if (!txt) return '';
+            if (doc.getTextWidth(txt) <= descTextW) return txt;
+            let t = txt;
+            while (t.length > 1 && doc.getTextWidth(t + '...') > descTextW) t = t.slice(0, -1);
+            return t.trimEnd() + '...';
+        };
         const cols: { title: string; style: Partial<Styles>; render: (ctx: RowCtx) => string }[] = [
             { title: '#', style: { halign: 'center', cellWidth: 7 }, render: ({ i }) => String(i + 1) },
-            { title: 'Código', style: { cellWidth: 20, fontStyle: 'bold' }, render: ({ sku }) => sku },
-            { title: 'Descripción', style: { cellWidth: 'auto' }, render: ({ line }) => line.description || '' },
-            { title: 'Cant.', style: { halign: 'right', cellWidth: 13 }, render: ({ qty }) => fmtInt(qty) },
+            { title: 'Código', style: { cellWidth: 18, fontStyle: 'bold' }, render: ({ sku }) => sku },
+            {
+                title: 'Descripción', style: { cellWidth: 'auto' }, render: ({ line }) => {
+                    // El título del producto va en UN SOLO renglón (recortado si no cabe);
+                    // la nota de la línea (si existe) se imprime debajo, estilo WorldOffice.
+                    const desc = fitOneLine(line.description || '');
+                    const note = (line as { notes?: string | null }).notes;
+                    if (note && String(note).trim()) {
+                        // Prefijo ASCII: la fuente estándar del PDF no trae glifos como "↳"
+                        // (salen como mojibake y descuadran el renglón).
+                        const noteLines = String(note).trim().split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+                        if (noteLines.length) return desc + '\n' + noteLines.map(n => `- ${n}`).join('\n');
+                    }
+                    return desc;
+                },
+            },
+            { title: 'Cant.', style: { halign: 'right', cellWidth: 12 }, render: ({ qty }) => fmtInt(qty) },
             ...(hideLote ? [] : [
-                { title: 'Lote', style: { halign: 'center', cellWidth: 16, minCellHeight: 9 } as Partial<Styles>, render: () => '' },
-                { title: 'F. Venc.', style: { halign: 'center', cellWidth: 16, minCellHeight: 9 } as Partial<Styles>, render: () => '' },
+                { title: 'Lote', style: { halign: 'center', cellWidth: 15, minCellHeight: 6 } as Partial<Styles>, render: () => '' },
+                { title: 'F. Venc.', style: { halign: 'center', cellWidth: 15, minCellHeight: 6 } as Partial<Styles>, render: () => '' },
             ]),
-            { title: 'U. Med', style: { halign: 'center', cellWidth: 10 }, render: () => 'Und.' },
+            { title: 'U. Med', style: { halign: 'center', cellWidth: 9 }, render: () => 'Und.' },
             { title: 'Vr Unitario', style: { halign: 'right', cellWidth: 18 }, render: ({ price }) => fmtInt(price) },
-            { title: 'IVA', style: { halign: 'center', cellWidth: 10 }, render: ({ iva }) => `${iva}%` },
+            { title: 'IVA', style: { halign: 'center', cellWidth: 9 }, render: ({ iva }) => `${iva}%` },
             { title: 'Vr IVA', style: { halign: 'right', cellWidth: 16 }, render: ({ ivaAmt }) => fmtInt(ivaAmt) },
-            { title: 'Dcto %', style: { halign: 'center', cellWidth: 10 }, render: () => '0' },
+            { title: 'Dcto %', style: { halign: 'center', cellWidth: 9 }, render: () => '0' },
             { title: 'Total', style: { halign: 'right', cellWidth: 22, fontStyle: 'bold' }, render: ({ line, total }) => fmtInt(Number(line.line_total) || total) },
         ];
+        // Calcula el ancho real de texto de la columna "Descripción": ancho útil de la
+        // página menos la suma de columnas de ancho fijo, menos el padding (2mm por lado).
+        {
+            const fixedSum = cols.reduce((s, c) => s + (typeof c.style.cellWidth === 'number' ? (c.style.cellWidth as number) : 0), 0);
+            descTextW = Math.max(24, (pw - 2 * M) - fixedSum - 4);
+            // La medición del texto se hace a la fuente/ tamaño de la tabla (helvetica 7).
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(7);
+        }
 
         let calcSubtotal = 0;
         let calcTaxes = 0;
@@ -475,9 +519,10 @@ export const documentPdfService = {
             head: [cols.map((c) => c.title)],
             body: tBody,
             styles: {
-                fontSize: 8,
-                cellPadding: { top: 2.6, bottom: 2.6, left: 2.5, right: 2.5 },
+                fontSize: 7,
+                cellPadding: { top: 1.4, bottom: 1.4, left: 2, right: 2 },
                 font: 'helvetica',
+                valign: 'middle',
                 textColor: INK as unknown as [number, number, number],
                 lineColor: LINE as unknown as [number, number, number],
                 lineWidth: 0.1,
@@ -486,10 +531,10 @@ export const documentPdfService = {
                 fillColor: PRIMARY as unknown as [number, number, number],
                 textColor: WHITE as unknown as [number, number, number],
                 fontStyle: 'bold',
-                fontSize: 7.5,
+                fontSize: 7,
                 halign: 'center',
                 valign: 'middle',
-                cellPadding: 2.8,
+                cellPadding: 2,
                 lineWidth: 0,
             },
             alternateRowStyles: { fillColor: SOFT as unknown as [number, number, number] },
@@ -624,32 +669,32 @@ export const documentPdfService = {
             const pageH = doc.internal.pageSize.height;
             // Alto estimado del pie para decidir salto de página
             const bancos = ic?.bancos || [];
-            const needed = 10 + Math.ceil(bancos.length / 2) * 3 + 26 + 8;
+            const needed = 8 + Math.ceil(bancos.length / 2) * 2.6 + 22 + 7;
             if (y + needed > pageH - M) { doc.addPage(); y = M; }
 
             // Nota legal (letra de cambio)
             const pieLegal = ic?.pie_legal || 'La presente factura de venta electrónica se asemeja en todos sus efectos legales a una letra de cambio (Art. 774 C.Co, Ley 1231 de 2008).';
-            doc.setFontSize(6.5); doc.setFont('helvetica', 'normal'); doc.setTextColor(...MUTED);
-            for (const w of (doc.splitTextToSize(pieLegal, CW - 8) as string[])) { doc.text(w, pw / 2, y, { align: 'center' }); y += 3; }
-            y += 1.5;
+            doc.setFontSize(6.3); doc.setFont('helvetica', 'normal'); doc.setTextColor(...MUTED);
+            for (const w of (doc.splitTextToSize(pieLegal, CW - 8) as string[])) { doc.text(w, pw / 2, y, { align: 'center' }); y += 2.6; }
+            y += 0.8;
 
             // Cuentas bancarias
             if (bancos.length) {
-                doc.setFontSize(6.5); doc.setFont('helvetica', 'bold'); doc.setTextColor(...INK);
+                doc.setFontSize(6.3); doc.setFont('helvetica', 'bold'); doc.setTextColor(...INK);
                 doc.text(`Favor consignar a nombre de ${company.name}:`, pw / 2, y, { align: 'center' });
-                y += 3.2;
+                y += 2.8;
                 doc.setFont('helvetica', 'normal'); doc.setTextColor(...MUTED);
                 const bLines = bancos.map(b => `${b.banco || ''} ${b.tipo || ''} N° ${b.numero || ''}`.trim());
                 // dos por renglón
                 for (let i = 0; i < bLines.length; i += 2) {
                     const row = bLines.slice(i, i + 2).join('       ·       ');
-                    doc.text(row, pw / 2, y, { align: 'center' }); y += 3;
+                    doc.text(row, pw / 2, y, { align: 'center' }); y += 2.6;
                 }
             }
-            y += 2;
+            y += 1;
 
             // Banda inferior: QR + representación gráfica | contacto + correos
-            const bandH = 26;
+            const bandH = 22;
             if (y + bandH > pageH - M) { doc.addPage(); y = M; }
             const bandY = y;
             const colL = CW * 0.52;
@@ -662,8 +707,8 @@ export const documentPdfService = {
             if (ed?.qr_data) {
                 try {
                     const qrUrl = await QRCode.toDataURL(ed.qr_data, { margin: 0, width: 240, errorCorrectionLevel: 'M' });
-                    doc.addImage(qrUrl, 'PNG', M + 2, bandY + 2, 22, 22);
-                    qrW = 24;
+                    doc.addImage(qrUrl, 'PNG', M + 2, bandY + 2, 18, 18);
+                    qrW = 20;
                 } catch { /* sigue sin QR */ }
             }
             const repX = M + 2 + qrW + 1;
@@ -693,7 +738,7 @@ export const documentPdfService = {
                 if (ct.cartera) { doc.text(`Cartera: ${ct.cartera}`, cx, ey); ey += 3; }
                 if (ct.contabilidad) { doc.text(`Contabilidad: ${ct.contabilidad}`, cx, ey); ey += 3; }
             }
-            y = bandY + bandH + 3;
+            y = bandY + bandH + 2;
 
             // CUFE + expedición
             if (ed?.cufe) {
@@ -711,7 +756,7 @@ export const documentPdfService = {
             }
 
             // Proveedor tecnológico
-            doc.setDrawColor(...LINE); doc.setLineWidth(0.3); doc.line(M, y, M + CW, y); y += 3;
+            doc.setDrawColor(...LINE); doc.setLineWidth(0.3); doc.line(M, y, M + CW, y); y += 2.5;
             const ptNombre = ic?.pt_nombre || 'Factus';
             const ptNit = ic?.pt_nit ? ` NIT ${ic.pt_nit}` : '';
             const sw = ic?.software || 'Factus';
