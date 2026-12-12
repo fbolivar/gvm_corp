@@ -230,7 +230,10 @@ export function ExecutiveDashboard() {
                                         }}
                                         itemStyle={{ color: '#0096E6', fontWeight: 600, fontSize: '11px' }}
                                         labelStyle={{ color: '#334155', fontWeight: 600, marginBottom: '0.25rem' }}
-                                        labelFormatter={(label) => format(new Date(label), 'PPP', { locale: dateLocale })}
+                                        labelFormatter={(label) => {
+                                            const d = new Date(String(label));
+                                            return isNaN(d.getTime()) ? String(label ?? '') : format(d, 'PPP', { locale: dateLocale });
+                                        }}
                                     />
                                     <Area
                                         type="monotone"

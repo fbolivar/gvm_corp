@@ -177,7 +177,10 @@ export function CRMInsightsDashboard({ stats }: Props) {
                                         <Tooltip
                                             cursor={{ fill: '#f8fafc' }}
                                             contentStyle={{ borderRadius: '0.75rem', border: '1px solid #e2e8f0', boxShadow: '0 4px 12px rgba(0,0,0,0.05)', padding: '10px 14px', fontSize: '12px' }}
-                                            formatter={(value: number | undefined) => [`$${(value ?? 0).toLocaleString('es-CO')}`, 'Valor']}
+                                            formatter={(value) => {
+                                                const n = typeof value === 'number' ? value : Number(value) || 0;
+                                                return [`$${n.toLocaleString('es-CO')}`, 'Valor'];
+                                            }}
                                         />
                                         <Bar dataKey="value" fill="#0096E6" radius={[0, 8, 8, 0]} barSize={28}>
                                             {stageData.map((_, index) => (
